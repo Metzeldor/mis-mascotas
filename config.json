@@ -30,7 +30,7 @@
     "color_pelaje": "#F7F4F0",
     "color_ojos": "#8FD3F2",
     "parche_ojo": false,
-    "oreja_negra": true,
+    "oreja_negra": false,
     "mancha_cola": "negra",
     "velocidad": 1.9,
     "tono_maullido": 1.6,
@@ -39,14 +39,33 @@
     "calma": false,
     "cambio_estado_min_s": 2,
     "cambio_estado_max_s": 5,
-    "delgadez": 0.76
+    "delgadez": 0.76,
+    "mancha_frente": true
   },
   "arbol": {
     "activo": true,
     "luces": "parpadeo",
-    "posicion": 0.85
+    "posicion": 0.9659
   },
   "cadencia": 0.75,
   "calma": true,
-  "altura_max_salto": 0.4
+  "altura_max_salto": 0.4,
+  "lagartija": {
+    "activo": true,
+    "tamano": 1.0,
+    "cada_min_s": 120,
+    "cada_max_s": 300
+  },
+  "comedero": {
+    "activo": true,
+    "posicion": 0.27,
+    "tamano": 1.0,
+    "cada_min_s": 240,
+    "cada_max_s": 480
+  },
+  "arenero": {
+    "activo": true,
+    "posicion": 0.07,
+    "tamano": 1.0
+  }
 }

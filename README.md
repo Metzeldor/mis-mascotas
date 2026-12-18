@@ -1,7 +1,8 @@
 # Mis mascotas
 
 Una gata tranquila, un gato mediano juguetón y un árbol de Navidad que viven en
-tu escritorio Linux. Todo está dibujado por código con QPainter: no hay imágenes.
+tu escritorio Linux. A veces aparece una lagartija y la persiguen.
+Comen y beben en su comedero y después van al arenero. Todo está dibujado por código con QPainter: no hay imágenes.
 
 ## Probarlo
 
@@ -13,12 +14,19 @@ python3 main.py
 Si ya está abierto, ejecutarlo otra vez muestra el menú (llamar, dormir, ocultar,
 cerrar). Necesita una sesión X11; en Wayland solo caminan por el suelo.
 
+## Comedero y arenero
+
+Arrástralos a los lados para cambiarlos de sitio. Un clic rellena el comedero o
+limpia el arenero; el comedero vacío se rellena solo al cabo de medio minuto.
+
 ## Archivos
 
 | Archivo | Contenido |
 |---|---|
 | `main.py` | Dibujo de los gatos, comportamiento, lectura de ventanas y menú |
 | `arbol.py` | Árbol de Navidad: dibujo, balanceo y luces |
+| `lagartija.py` | Lagartija que aparece de vez en cuando y los gatos persiguen |
+| `muebles.py` | Comedero (comida y agua) y arenero |
 | `config.json` | Ajustes: tamaño, colores, velocidad, altura de salto... |
 | `pruebas/` | Pruebas automáticas; no necesitan pantalla |
 | `herramientas/hoja_de_poses.py` | Dibuja todas las poses en un PNG |

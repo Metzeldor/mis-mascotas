@@ -17,11 +17,17 @@ falso y llaman a `gata.paso()`. El gato mediano avanza dentro de ese mismo paso.
 
 - La gata es grande, calmada, lenta y duerme mucho más que el mediano.
 - El mediano mide el 70 % de la gata, es más delgado, rápido y juguetón; tiene la
-  cola negra, una oreja negra y una manchita negra en el cuerpo.
+  cola negra, la oreja izquierda blanca, una manchita en el cuerpo y otra que
+  sube de su ojo derecho y cubre la mitad interior de la oreja derecha. La gata
+  tiene el parche en el ojo izquierdo. Izquierda y derecha son **las del gato**, y no
+  cambian al girarse (`Paleta.espejo`).
 - Al agarrarlos, cara y cuerpo se ponen de frente, mirando al usuario.
 - Juegan con el árbol **solo** si ya están cerca; nunca van a buscarlo.
 - Uno sobre una ventana y otro debajo: el de abajo se levanta y araña la pantalla.
 - Solo saltan a ventanas hasta el 40 % de la altura de la pantalla, desde el suelo.
+- De vez en cuando aparece una lagartija y los gatos la persiguen. Nunca le hacen
+  daño: si la atrapan, juegan un momento y se escapa.
+- De vez en cuando comen y beben en el comedero; **después de comer** van al arenero.
 - Cerrado no deja procesos. Ocultos no gastan CPU. No arranca solo con el PC.
 
 ## Cómo está organizado
@@ -37,7 +43,12 @@ falso y llaman a `gata.paso()`. El gato mediano avanza dentro de ese mismo paso.
   para relacionarse con `self.mama`. Solo la gata tiene temporizadores.
 - **Personalidad**: constantes de clase (`PESOS`, `SIESTA`, `GUSTO_ARBOL`,
   `GANAS_SUBIR`...) y los valores de `config.json`.
-- **Orden de decisión** en `pensar()`: perseguir > arañar > árbol > lo demás.
+- **Orden de decisión** en `pensar()`: cazar la lagartija > perseguir > comer y arenero > arañar > árbol > lo demás.
+- **`Lagartija`** (`lagartija.py`): no tiene temporizador; la mueve `Gato.paso()` y
+  cuenta en fotogramas. Los gatos la siguen con `cazar()`.
+- **`Comedero`** y **`Arenero`** (`muebles.py`): tampoco tienen temporizador. Los pasos
+  están en `Gato.rutina_diaria()`; un sitio está ocupado si la `rutina` del otro gato
+  lo dice, sin reservas que liberar. El arenero se pone delante del gato que lo usa.
 - **`Mando`**: instancia única por QLocalSocket; muestra el menú.
 
 `config.json` manda sobre `CONFIG_POR_DEFECTO` y `CONFIG_GATITO`: si cambias un

@@ -41,6 +41,8 @@ from PyQt5.QtGui import (QCursor, QPainter, QColor, QPen, QPixmap, QPolygonF, QR
 from PyQt5.QtWidgets import QApplication, QWidget, QMenu, QMessageBox
 
 from arbol import Arbol, MEDIO_U
+from lagartija import Lagartija, soltar
+from muebles import Arenero, Comedero
 
 DIR_APP = os.path.dirname(os.path.abspath(__file__))
 CONFIG_INCLUIDA = os.path.join(DIR_APP, "config.json")
@@ -74,6 +76,11 @@ CONFIG_POR_DEFECTO = {
     "gatito": {"activo": True},           # ver CONFIG_GATITO
     "arbol": {"activo": True, "posicion": 0.85, "tamano": 1.0,
               "luces": "parpadeo"},
+    "lagartija": {"activo": True, "tamano": 1.0,
+                  "cada_min_s": 120, "cada_max_s": 300},   # entre visitas
+    "comedero": {"activo": True, "posicion": 0.27, "tamano": 1.0,
+                 "cada_min_s": 240, "cada_max_s": 480},    # entre comidas
+    "arenero": {"activo": True, "posicion": 0.07, "tamano": 1.0},
     "velocidad": 1.2,                     # largo del paso
     "cadencia": 0.75,                     # ritmo de las patas (la gata, pausada)
     "calma": True,                        # párpados relajados
@@ -97,9 +104,10 @@ CONFIG_GATITO = {
     "color_panza": "#FFFFFF",
     "color_ojos": "#8FD3F2",
     "parche_ojo": False,
-    "oreja_negra": True,
+    "oreja_negra": False,
     "mancha_cola": "negra",               # "negra" (entera), "punta", true o false
     "delgadez": 0.76,                     # grosor del cuerpo (1 = como la gata)
+    "mancha_frente": True,                # del ojo derecho a media oreja derecha
     "mancha_cuerpo": True,                # manchita negra en el lomo
     "velocidad": 1.9,
     "cadencia": 1.5,
@@ -159,6 +167,11 @@ class Paleta:
         self.mancha_modo = mancha if mancha in ("punta", "negra") else "mancha"
         self.mancha_cuerpo = (QColor(cfg.get("color_parche") or "#1E1E22")
                               if cfg.get("mancha_cuerpo") else None)
+        self.mancha_frente = (QColor(cfg.get("color_parche") or "#1E1E22")
+                              if cfg.get("mancha_frente") else None)
+        # Al mirar a la izquierda el dibujo se refleja: las marcas de la cara se
+        # pintan en el lado opuesto para que sigan en el mismo ojo del gato.
+        self.espejo = False
         self.calma = bool(cfg.get("calma"))
         self.oreja_negra = (QColor(cfg.get("color_parche") or "#1E1E22")
                             if cfg.get("oreja_negra") else None)
@@ -236,6 +249,7 @@ def dibujar_cabeza(p, pal, cx, cy, ojos="abiertos", giro=0.0, lengua=False,
                    frente=False, mirada=(0.0, 0.0)):
     """Cabeza en tres cuartos; con frente=True es simétrica y te mira a ti."""
     ojo_izq, ojo_der, nx = (-6.8, 6.8, 0.0) if frente else (-5.0, 8.0, 1.5)
+    lado = -1 if pal.espejo else 1      # dónde cae el lado izquierdo del gato
     p.save()
     p.translate(cx, cy)
     p.rotate(giro)
@@ -249,10 +263,19 @@ def dibujar_cabeza(p, pal, cx, cy, ojos="abiertos", giro=0.0, lengua=False,
         oreja.quadTo(QPointF(sx * 10, -23), QPointF(sx * 13.5, -21))
         oreja.quadTo(QPointF(sx * 16, -12), QPointF(sx * 15, -4))
         oreja.closeSubpath()
-        negra = pal.oreja_negra is not None and sx == 1
+        negra = pal.oreja_negra is not None and sx == lado
         p.setPen(borde)
         p.setBrush(pal.oreja_negra if negra else pal.pelo)
         p.drawPath(oreja)
+        media = None                # mitad interior de la oreja, de la punta a la base
+        if pal.mancha_frente is not None and sx == -lado:
+            media = QPainterPath()
+            media.addPolygon(QPolygonF([QPointF(sx * 13.2, -23), QPointF(sx * 8.8, -4),
+                                        QPointF(0, -4), QPointF(0, -23)]))
+            media.closeSubpath()
+            p.fillPath(oreja.intersected(media), pal.mancha_frente)
+            p.setBrush(Qt.NoBrush)
+            p.drawPath(oreja)
         p.setPen(Qt.NoPen)
         p.setBrush(pal.rosa.darker(160) if negra else pal.rosa)
         dentro = QPainterPath(QPointF(sx * 6.5, -10.5))
@@ -260,6 +283,8 @@ def dibujar_cabeza(p, pal, cx, cy, ojos="abiertos", giro=0.0, lengua=False,
         dentro.quadTo(QPointF(sx * 13.8, -12), QPointF(sx * 13.4, -7))
         dentro.closeSubpath()
         p.drawPath(dentro)
+        if media is not None:
+            p.fillPath(dentro.intersected(media), pal.rosa.darker(190))
         if pal.peludo:  # pelitos saliendo de la oreja
             p.setPen(_pluma(pal.pelo.lighter(103), 0.9))
             for k in range(3):
@@ -284,7 +309,15 @@ def dibujar_cabeza(p, pal, cx, cy, ojos="abiertos", giro=0.0, lengua=False,
         p.setClipPath(cara)
         p.setPen(Qt.NoPen)
         p.setBrush(pal.parche)
-        p.drawPath(forma_peluda(ojo_der + 0.8, -3.0, 8.0, 7.6, 13, 0.08, True, 1.0))
+        p.drawPath(forma_peluda((ojo_der if lado > 0 else ojo_izq) + 0.8 * lado, -3.0, 8.0, 7.6, 13, 0.08, True, 1.0))
+        p.restore()
+    # La mancha de la oreja baja por la frente hasta su ojo derecho
+    if pal.mancha_frente is not None:
+        p.save()
+        p.setClipPath(cara)
+        p.setPen(Qt.NoPen)
+        p.setBrush(pal.mancha_frente)
+        p.drawPath(forma_peluda(-6.9 * lado, -10.6, 4.3, 4.6, 10, 0.10, True, 0.5))
         p.restore()
     # Rayas de la frente (solo si el gato es atigrado)
     if pal.rayas is not None:
@@ -300,7 +333,7 @@ def dibujar_cabeza(p, pal, cx, cy, ojos="abiertos", giro=0.0, lengua=False,
     p.drawEllipse(QPointF(nx + 11.2, 5), 3.2, 2.0)
     # Ojos grandes
     for ex in (ojo_izq, ojo_der):
-        sobre_parche = pal.parche is not None and ex > 0
+        sobre_parche = pal.parche is not None and ex * lado > 0
         trazo = _pluma(QColor(15, 15, 18) if sobre_parche else pal.contorno, 1.3)
         p.setPen(trazo)
         if ojos == "abiertos":
@@ -769,6 +802,26 @@ def dibujar_gato(p, pal, estado, f):
         dibujar_pata(p, pal, 60, 73, 18, -90)
         dibujar_cabeza(p, pal, 78, 58)
 
+    elif estado == "comer":          # f 0-3 come, 4-7 bebe a lengüetazos
+        baja = (0.0, 1.6, 2.6, 1.2)[f % 4]
+        dibujar_cola(p, pal, (25, 66), (12, 74), (4, 72), (-1, 64 + baja * 0.6))
+        dibujar_pata(p, pal, 64, 65, 12, -8, pal.lejos)
+        dibujar_bola(p, pal, 33, 63, 17, 14.5, 18, 0.06)
+        dibujar_cuerpo(p, pal, 49, 60, 24, 14, giro=8)
+        dibujar_pata(p, pal, 57, 66, 11, 0)
+        dibujar_cabeza(p, pal, 76, 50 + baja, ojos="cerrados", giro=20,
+                       lengua=f >= 4 and f % 2 == 0)
+
+    elif estado == "arenero":        # agachado, concentrado y temblando un poco
+        tiembla = 0.5 if f % 2 else -0.5
+        dibujar_cola(p, pal, (30, 66), (14, 62), (8, 50), (4 + tiembla, 38))
+        dibujar_bola(p, pal, 38, 62, 20, 14, 20, 0.06)
+        dibujar_cuerpo(p, pal, 48 + tiembla, 56, 20, 18, giro=4, rayas=2,
+                       mancha=(-0.42, 0.14))
+        dibujar_pata(p, pal, 61, 64, 13, 0, pal.lejos)
+        dibujar_pata(p, pal, 53, 64, 13, 0)
+        dibujar_cabeza(p, pal, 57 + tiembla, 36, ojos="cerrados")
+
     elif estado in ("sentarse", "acicalarse", "jugar"):
         vaiven = (0, 2, 4, 2, 0, 0)[f % 6] if estado == "sentarse" else 1
         dibujar_cola(p, pal, (30, 70), (10, 75), (4, 67 - vaiven),
@@ -841,6 +894,7 @@ ZONAS = {
     "sentarse": (2, 6, 74, 74), "acicalarse": (2, 6, 74, 74),
     "tumbarse": (0, 34, 96, 46), "dormir": (12, 8, 88, 72),
     "jugar": (2, 6, 92, 74), "acecho": (-4, 30, 104, 50),
+    "comer": (-6, 14, 106, 66), "arenero": (-4, 6, 88, 74),
     "frente": (14, -12, 80, 96),
     "rascar": (14, -40, 80, 124),
 }
@@ -1106,6 +1160,8 @@ class Gato(QWidget):
     RITMO_RASCAR = 3                   # fotogramas por imagen: más = más lento
     GANAS_SUBIR, GANAS_BAJAR = 0.45, 0.5   # cada vez que sale a pasear
     PROB_SUBIR = 0.010                 # saltar a una ventana, por fotograma
+    VISTA_CAZA = 700                   # a qué distancia ve la lagartija
+    PROB_SALTO_CAZA = 0.03             # abalanzarse sobre ella, por fotograma
 
     def __init__(self, cfg, texto=None, lector=None, titulo="gato-escritorio"):
         super().__init__(None, FLAGS_BASE | Qt.WindowDoesNotAcceptFocus)
@@ -1162,6 +1218,14 @@ class Gato(QWidget):
         self.rascando = None          # "ir" o "rascar" (el otro está arriba)
         self.fin_rascar = 0.0
         self.descanso_rascar = 0.0
+        self.lagartija = None
+        self.cazando = False
+        self.descanso_caza = 0.0
+        self.comedero = self.arenero = None
+        self.rutina = None            # ver rutina_diaria()
+        self.fin_rutina = 0.0
+        self.prox_comida = time.monotonic() + random.uniform(40, 100)
+        self.prox_arenero = None      # solo tiene ganas después de comer
         self.tick = 0
         self.fase_paso = 0
         self._clave_dibujo = None
@@ -1275,6 +1339,7 @@ class Gato(QWidget):
         if estado is None and self.seguidores and random.random() < 0.05:
             bebe = self.seguidores[0]
             if (self.misma_plataforma(bebe) and not bebe.en_aire
+                    and bebe.rutina is None
                     and abs(bebe.x - self.x) < 600 * self.s):
                 self.persiguiendo = True           # ¡a perseguir al gatito!
                 self.fin_persecucion = time.monotonic() + random.uniform(3, 5)
@@ -1382,13 +1447,18 @@ class Gato(QWidget):
         self.actualizar_dibujo()
         for bebe in self.seguidores:          # un solo temporizador para todos
             bebe.paso()
+        for cosa in (self.lagartija, self.comedero, self.arenero):
+            if cosa is not None:
+                cosa.paso()
 
     def pensar(self):
+        if self.cazar():
+            return
         if self.persiguiendo:
             self.juego_arbol = self.rascando = None
             self.perseguir()
             return
-        if self.rascar_pantalla() or self.jugar_con_arbol():
+        if self.rutina_diaria() or self.rascar_pantalla() or self.jugar_con_arbol():
             return
         self.pensar_libre()
 
@@ -1408,6 +1478,175 @@ class Gato(QWidget):
             elif (self.cfg.get("subir_a_ventanas", True)
                   and random.random() < self.PROB_SUBIR):
                 self.intentar_subir()
+
+    # -- cazar la lagartija --------------------------------------------------------
+    def ve_lagartija(self):
+        lag = self.lagartija
+        if lag is None or not lag.disponible() or not self.isVisible():
+            return False
+        if self.buscar_suelo(self.x)[3] != lag.suelo[3]:     # está en otra pantalla
+            return False
+        if self.cazando:
+            return True
+        # dormido solo se entera si le pasa al lado
+        vista = 130 if self.estado == "dormir" else self.VISTA_CAZA
+        return (time.monotonic() >= self.descanso_caza
+                and abs(lag.x - self.x) < vista * self.esc_base)
+
+    def cazar(self):
+        """Devuelve True mientras persigue a la lagartija."""
+        if not self.ve_lagartija():
+            if self.cazando:
+                self.terminar_caza("sentarse", random.uniform(2, 4))
+            return False
+        if not self.cazando:
+            self.cazando = True
+            self.persiguiendo = False
+            self.juego_arbol = self.rascando = self.meta = None
+            self.cancelar_rutina()               # ya volverá a comer luego
+        if not self.en_suelo():                  # baja de la ventana
+            self.caer(self.dir * self.vel, atravesar=True)
+            return True
+        lag = self.lagartija
+        dx = lag.x - self.x
+        if abs(dx) < 30 * self.esc_base and lag.atrapar(self):
+            self.dir = lag.dir
+            self.terminar_caza("jugar", random.uniform(2.5, 3.5))
+            return True
+        if abs(dx) > self.vel * 2.5:             # con margen: si no, tiembla
+            self.dir = _signo(dx)
+        if (50 < abs(dx) / self.esc_base < 120
+                and random.random() < self.PROB_SALTO_CAZA):
+            self.feliz = False
+            self.saltar_a(lag.x, self.y, 22 * self.esc_base)
+            return True
+        if self.andar(corriendo=True):           # está pegada al borde: la acecha
+            self.estado = "acecho"
+        return True
+
+    def terminar_caza(self, estado, segundos):
+        self.cazando = False
+        self.reposar(estado, segundos)
+
+    def reposar(self, estado, segundos):
+        """Se queda un rato en esa pose antes de decidir otra cosa."""
+        self.cambiar_estado(estado)
+        self.proximo_cambio = time.monotonic() + segundos
+
+    # -- comer, beber y arenero ------------------------------------------------------
+    def rutina_diaria(self):
+        """Come, bebe y al rato va al arenero. Devuelve True mientras está en ello.
+        Pasos: ir_comida > comer > ir_agua > beber ... ir_arenero > cavar >
+        necesidad > tapar."""
+        ahora = time.monotonic()
+        if self.rutina is None:
+            # al acabar la siesta come antes de echarse otra
+            if (not self.isVisible()
+                    or self.estado == "dormir" and ahora < self.proximo_cambio):
+                return False
+            if (self.prox_arenero is not None and ahora >= self.prox_arenero
+                    and self.arenero is not None and self.arenero.disponible(self)):
+                self.empezar("ir_arenero", 90)
+            elif (ahora >= self.prox_comida and self.comedero is not None
+                    and self.comedero.disponible(self)
+                    and self.comedero.queda("comida")):
+                self.empezar("ir_comida", 90)
+            else:
+                return False
+            self.juego_arbol = self.rascando = self.meta = None
+        paso = self.rutina
+        mueble = (self.arenero if paso in ("ir_arenero", "cavar", "necesidad", "tapar")
+                  else self.comedero)
+        if (not mueble.disponible(self)
+                or (paso.startswith("ir_") and ahora >= self.fin_rutina)):
+            self.cancelar_rutina()               # no puede: lo intenta más tarde
+            self.prox_comida = max(self.prox_comida, ahora + 45)
+            if self.prox_arenero is not None:
+                self.prox_arenero = ahora + 30
+            self.reposar("sentarse", 2)
+            return True
+        if not self.en_suelo():
+            self.caer(self.dir * self.vel, atravesar=True)
+            return True
+
+        if mueble is self.comedero:
+            que = "comida" if paso in ("ir_comida", "comer") else "agua"
+            comiendo = "comer" if que == "comida" else "beber"
+            x, mira = mueble.sitio(self, que)
+            if paso.startswith("ir_"):
+                if self.ir_a(x, ocupado=self.otro_en(comiendo)):
+                    self.dir = mira
+                    self.empezar(comiendo, random.uniform(4, 7))
+                return True
+            if abs(self.x - x) > self.vel * 3:   # le han movido el plato
+                self.empezar("ir_" + que, 90)
+                return True
+            self.dir, self.estado = mira, paso
+            mueble.consumir(que, 0.0024 * self.s / self.esc_base)
+            if ahora >= self.fin_rutina or not mueble.queda(que):
+                if paso == "comer":
+                    self.empezar("ir_agua", 90)
+                else:
+                    self.prox_comida = ahora + random.uniform(*mueble.cada)
+                    self.prox_arenero = ahora + random.uniform(6, 18)
+                    self.rutina = None
+                    self.reposar("acicalarse", random.uniform(3, 5))   # se relame
+            return True
+
+        if paso == "ir_arenero":
+            if self.ir_a(mueble.x, self.otro_en("cavar", "necesidad", "tapar")):
+                self.empezar("cavar", 1.8)
+                mueble.raise_()                  # la bandeja le tapa las patas
+            return True
+        if abs(self.x - mueble.x) > self.vel * 3:
+            self.empezar("ir_arenero", 90)
+            return True
+        self.estado = "arenero" if paso == "necesidad" else "jugar"
+        if paso != "necesidad" and self.tick % 6 == 0:
+            mueble.salpicar(self.dir)
+        if ahora >= self.fin_rutina:
+            if paso == "cavar":
+                self.empezar("necesidad", random.uniform(3, 4.5))
+            elif paso == "necesidad":
+                mueble.ensuciar()
+                self.dir = -self.dir             # se da la vuelta para taparlo
+                self.empezar("tapar", 2.2)
+            else:
+                self.prox_arenero = None
+                self.cancelar_rutina()
+                self.reposar("caminar", 4)       # y se va tan tranquilo
+        return True
+
+    def empezar(self, paso, segundos):
+        self.rutina = paso
+        self.fin_rutina = time.monotonic() + segundos
+
+    def cancelar_rutina(self):
+        if self.en_la_arena():
+            self.raise_()
+        self.rutina = None
+
+    def en_la_arena(self):
+        return self.rutina in ("cavar", "necesidad", "tapar")
+
+    def otro_en(self, *pasos):
+        o = self.companero()
+        return o is not None and o.isVisible() and o.rutina in pasos
+
+    def ir_a(self, x, ocupado=False):
+        """Camina hasta x. Si el sitio está ocupado, espera sentado cerca."""
+        dx = x - self.x
+        if ocupado and abs(dx) < 130 * self.esc_base:
+            self.estado = "sentarse"
+            if abs(dx) > self.vel * 3:
+                self.dir = _signo(dx)
+            return False
+        if abs(dx) <= self.vel * 2.5:
+            self.x = x
+            return True
+        self.dir = _signo(dx)
+        self.andar(corriendo=abs(dx) > 200 * self.esc_base)
+        return False
 
     # -- arañar la pantalla cuando el otro gato está arriba ------------------------
     def companero(self):
@@ -1518,6 +1757,9 @@ class Gato(QWidget):
 
     def ordenar(self, estado):
         """Orden del menú: deja lo que hace y obedece."""
+        self.cazando = False
+        self.descanso_caza = time.monotonic() + 20
+        self.cancelar_rutina()
         self.juego_arbol = self.rascando = None
         self.descanso_rascar = time.monotonic() + 20
         self.descanso_arbol = time.monotonic() + 20
@@ -1544,7 +1786,7 @@ class Gato(QWidget):
 
     def reaccionar_juego(self, bebe):
         """El gatito se le ha abalanzado."""
-        if self.en_aire or self.arrastrando or self.persiguiendo:
+        if self.en_aire or self.arrastrando or self.persiguiendo or self.rutina:
             return
         ahora = time.monotonic()
         if self.estado == "dormir":
@@ -1617,6 +1859,10 @@ class Gato(QWidget):
             return "rascar", (t // self.RITMO_RASCAR) % 8
         if self.estado == "acecho":
             return "acecho", (t // 2) % 4
+        if self.estado in ("comer", "beber"):
+            return "comer", (t // 3) % 4 + (4 if self.estado == "beber" else 0)
+        if self.estado == "arenero":
+            return "arenero", (t // 2) % 2
         return self.estado, (t // 7) % 6
 
     def pixmap(self, estado, f, direccion):
@@ -1636,6 +1882,7 @@ class Gato(QWidget):
                 p.scale(-1, 1)
             p.scale(self.s, self.s)
             p.translate(MARGEN_U, MARGEN_U + extra)
+            self.pal.espejo = direccion < 0
             dibujar_gato(p, self.pal, estado, f)
             p.restore()
             if estado == "dormir":
@@ -1648,6 +1895,8 @@ class Gato(QWidget):
 
     def actualizar_dibujo(self):
         estado, f = self.frame_actual()
+        # dentro del arenero pisa la arena, no el suelo
+        y = self.y - (6 * self.esc_base if self.en_la_arena() else 0)
         # de frente no se refleja: parche y manchas siempre en el mismo lado
         clave = (estado, f, 1 if estado in ("frente", "rascar") else self.dir)
         extra = EXTRA_U.get(estado, 0.0)
@@ -1665,13 +1914,13 @@ class Gato(QWidget):
                 if alto != self.height():
                     self._pos_actual = None
                     self.setGeometry(int(round(self.x - self.w_px / 2)),
-                                     int(round(self.y - PIES_U * s)) - int(extra * s),
+                                     int(round(y - PIES_U * s)) - int(extra * s),
                                      self.w_px, alto)
                 self.setMask(QRegion(QRect(int(zx * s), int(zy * s),
                                            int(zw * s), int(zh * s))))
             self.update()
         pos = (int(round(self.x - self.w_px / 2)),
-               int(round(self.y - PIES_U * self.s)) - int(extra * self.s))
+               int(round(y - PIES_U * self.s)) - int(extra * self.s))
         if pos != self._pos_actual:
             self._pos_actual = pos
             self.move(*pos)
@@ -1697,6 +1946,7 @@ class Gato(QWidget):
             self.en_aire = False
             self.plataforma = None
             self.persiguiendo = False
+            self.cancelar_rutina()
             self.juego_arbol = self.rascando = None
             self.descanso_rascar = 0.0
             if self.companero() is not None:     # te lo llevas: el otro reacciona
@@ -1753,6 +2003,8 @@ class Gatito(Gato):
     RITMO_RASCAR = 2
     GANAS_SUBIR, GANAS_BAJAR = 0.35, 0.4
     PROB_SUBIR = 0.020
+    VISTA_CAZA = 1400
+    PROB_SALTO_CAZA = 0.10
 
     def __init__(self, cfg, mama):
         super().__init__(cfg, lector=mama.lector, titulo="gato-escritorio-gatito")
@@ -1812,6 +2064,11 @@ class Gatito(Gato):
             self.modo = "acercarse"
             self.fin_modo = ahora + 14
 
+    def reposar(self, estado, segundos):
+        super().reposar(estado, segundos)
+        self.modo = "libre" if estado == "caminar" else "quieto"
+        self.fin_modo = self.proximo_cambio
+
     def atrapado(self):
         """Mamá lo alcanzó: se tumba panza arriba a jugar."""
         self.modo = "quieto"
@@ -1843,11 +2100,16 @@ class Gatito(Gato):
 
     def pensar(self):
         m, ahora = self.mama, time.monotonic()
+        if self.cazar():
+            return
         if m.persiguiendo and self.misma_plataforma(m):   # ¡huye!
             self.juego_arbol = self.rascando = None
             self.dir = _signo(self.x - m.x)
             if self.andar(corriendo=True):
                 self.dir = -self.dir
+            return
+        if ((self.rutina or self.modo in ("libre", "corretear", "acercarse", "quieto"))
+                and self.rutina_diaria()):
             return
         if (self.modo in ("libre", "corretear", "acercarse", "quieto")
                 and self.rascar_pantalla()):
@@ -1959,10 +2221,12 @@ class Gatito(Gato):
 
 
 def alternar_arbol(arbol):
+    """Muestra u oculta el árbol, el comedero o el arenero."""
     arbol.mostrar(not arbol.isVisible())
     if arbol.isVisible():
         QTimer.singleShot(300, lambda: fijar_siempre_encima(arbol))
-        QTimer.singleShot(900, arbol.traer_gatos)
+        QTimer.singleShot(900, getattr(arbol, "traer_gatos", None)
+                          or arbol.ordenar_capas)
 
 
 # ---------------------------------------------------------------------------
@@ -2006,6 +2270,9 @@ class Mando:
             g.setVisible(visible)
             if visible:
                 QTimer.singleShot(300, lambda g=g: fijar_siempre_encima(g))
+        lag = self.gatos[0].lagartija
+        if lag is not None and not visible:
+            lag.irse()
         # Ocultos no gastan nada: se paran el movimiento y la lectura de ventanas
         # (el primer gato lleva los temporizadores de todos)
         for t in (self.gatos[0].timer, self.gatos[0].timer_ventanas):
@@ -2029,6 +2296,23 @@ class Mando:
         for g in self.gatos:
             g.ordenar(estado)
 
+    def dar_de_comer(self):
+        self.ver_gatos(True)
+        comedero = self.gatos[0].comedero
+        if not comedero.isVisible():
+            alternar_arbol(comedero)
+        comedero.accion()
+        for g in self.gatos:
+            g.prox_comida = 0.0
+            if g.estado == "dormir":
+                g.ordenar("sentarse")
+
+    def soltar_lagartija(self, lag):
+        self.ver_gatos(True)
+        for g in self.gatos:
+            g.descanso_caza = 0.0
+        soltar(lag)
+
     def menu(self):
         if self.abierto:
             return
@@ -2039,11 +2323,20 @@ class Mando:
         m.addAction("Llamar a los gatos aquí", lambda: self.llamar(pos))
         m.addAction("A pasear", lambda: self.todos("caminar"))
         m.addAction("A dormir", lambda: self.todos("dormir"))
+        lag = self.gatos[0].lagartija
+        if lag is not None:
+            m.addAction("Soltar la lagartija", lambda: self.soltar_lagartija(lag))
+        if self.gatos[0].comedero is not None:
+            m.addAction("Darles de comer", self.dar_de_comer)
         m.addSeparator()
         m.addAction("Ocultar gatos" if visibles else "Mostrar gatos",
                     lambda: self.ver_gatos(not visibles))
         m.addAction("Ocultar árbol" if self.arbol.isVisible() else "Mostrar árbol",
                     lambda: alternar_arbol(self.arbol))
+        for mueble in (self.gatos[0].comedero, self.gatos[0].arenero):
+            if mueble is not None:
+                m.addAction(("Ocultar " if mueble.isVisible() else "Mostrar ")
+                            + mueble.CLAVE, lambda mu=mueble: alternar_arbol(mu))
         m.addSeparator()
         m.addAction("Cerrar mascotas", QApplication.quit)
         m.exec_(pos)
@@ -2108,6 +2401,31 @@ def main():
         arbol.traer_gatos()
     QTimer.singleShot(400, lambda: fijar_siempre_encima(arbol))
     QTimer.singleShot(1200, arbol.traer_gatos)
+
+    for clase in (Comedero, Arenero):
+        datos = dict(CONFIG_POR_DEFECTO[clase.CLAVE])
+        datos.update(cfg.get(clase.CLAVE) or {})
+        mueble = clase(datos, gato.esc_base, RUTA_CONFIG, FLAGS_BASE)
+        mueble.gatos = arbol.gatos
+        if clase is Comedero:
+            lo = max(30.0, float(datos["cada_min_s"]))
+            mueble.cada = (lo, max(lo, float(datos["cada_max_s"])))
+        gato.lector.ignorar.add(int(mueble.winId()))
+        for g in arbol.gatos:
+            setattr(g, clase.CLAVE, mueble)
+        if datos.get("activo", True):
+            mueble.show()
+        QTimer.singleShot(400, lambda m=mueble: fijar_siempre_encima(m))
+        QTimer.singleShot(1300, mueble.ordenar_capas)
+
+    cfg_lag = dict(CONFIG_POR_DEFECTO["lagartija"])
+    cfg_lag.update(cfg.get("lagartija") or {})
+    lagartija = Lagartija(cfg_lag, arbol.gatos, FLAGS_BASE,
+                          lambda w: QTimer.singleShot(
+                              100, lambda: fijar_siempre_encima(w)))
+    gato.lector.ignorar.add(int(lagartija.winId()))
+    for g in arbol.gatos:
+        g.lagartija = lagartija
     app.mando = Mando(arbol.gatos, arbol)
     sys.exit(app.exec_())
 
