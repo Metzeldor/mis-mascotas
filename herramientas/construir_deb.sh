@@ -2,13 +2,13 @@
 # Genera el instalador: herramientas/construir_deb.sh [versión] [carpeta de salida]
 set -eu
 RAIZ=$(cd "$(dirname "$0")/.." && pwd)
-VERSION=${1:-1.2}
+VERSION=${1:-1.3}
 SALIDA=${2:-$RAIZ/dist}
 B=$(mktemp -d); trap 'rm -rf "$B"' EXIT
 APP=$B/usr/share/gato-escritorio
 mkdir -p "$B/DEBIAN" "$APP" "$B/usr/bin" "$B/usr/share/applications" \
          "$B/usr/share/doc/gato-escritorio" "$SALIDA"
-install -m644 "$RAIZ/main.py" "$RAIZ/arbol.py" "$RAIZ/lagartija.py" "$RAIZ/muebles.py" "$RAIZ/icono.png" "$RAIZ/config.json" "$APP/"
+install -m644 "$RAIZ/main.py" "$RAIZ/arbol.py" "$RAIZ/lagartija.py" "$RAIZ/muebles.py" "$RAIZ/pelota.py" "$RAIZ/icono.png" "$RAIZ/config.json" "$APP/"
 install -m644 "$RAIZ/README.md" "$B/usr/share/doc/gato-escritorio/"
 install -m644 "$RAIZ/LICENSE" "$B/usr/share/doc/gato-escritorio/copyright"
 printf '#!/bin/sh\nexec python3 /usr/share/gato-escritorio/main.py "$@"\n' > "$B/usr/bin/mis-mascotas"
@@ -34,7 +34,8 @@ Recommends: pulseaudio-utils | alsa-utils
 Maintainer: Mis mascotas <noreply@example.com>
 Description: Gatos que pasean por tu escritorio
  Una gata tranquila y un gato mediano juguetón que caminan por la barra de
- tareas, suben a las ventanas, juegan con un árbol de Navidad y persiguen lagartijas.
+ tareas, suben a las ventanas, juegan con un árbol de Navidad y una pelota, y persiguen lagartijas
+ y el puntero del ratón.
 F
 find "$B" -type d -exec chmod 755 {} +
 chmod 644 "$B/usr/share/applications/mis-mascotas.desktop"
