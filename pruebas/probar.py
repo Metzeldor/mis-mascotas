@@ -4,6 +4,7 @@ import os
 import random
 import sys
 import tempfile
+import time as espera
 import unittest
 from collections import Counter
 
@@ -12,7 +13,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
 from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt, qInstallMessageHandler
-from PyQt5.QtGui import QMouseEvent
+from PyQt5.QtGui import QBitmap, QImage, QMouseEvent, QPainter, QRegion
 from PyQt5.QtWidgets import QApplication
 
 qInstallMessageHandler(lambda *a: None)      # avisos del modo sin pantalla
@@ -244,12 +245,14 @@ class Caso(unittest.TestCase):
         self.muebles(gata, gatito)
         gata.ESTADOS, gata.PESOS = ["dormir"], [1]      # encadenaría siestas
         gata.prox_comida = 0.0
+        gatito.prox_comida = float("inf")        # que no le ocupe el plato
+        gata.reaccionar_juego = lambda bebe: None   # ni la despierte
         gata.cambiar_estado("dormir")
         despierta = gata.proximo_cambio
         for _ in self.pasar(gata, 1500):
             if gata.rutina:
                 break
-        self.assertEqual(gata.rutina, "ir_comida")
+        self.assertIn(gata.rutina, ("ir_comida", "comer"))   # ya junto al plato
         self.assertGreaterEqual(Reloj.t, despierta)
 
     def test_arenero_y_comedero_al_clic(self):
@@ -303,6 +306,185 @@ class Caso(unittest.TestCase):
         mando.llamar(QPoint(200, 100))
         self.assertTrue(gata.timer.isActive() and gatito.isVisible())
         mando.ver_gatos(False)
+
+    def pelota(self, gata, gatito):
+        b = M.Pelota({}, [gata, gatito], M.FLAGS_BASE)
+        b.con_gatos(True)
+        self.addCleanup(b.hide)
+        gata.pelota = gatito.pelota = b
+        return b
+
+    def test_la_pelota_se_para_y_no_se_sale(self):
+        gata, gatito, _ = self.mundo(1)
+        b = self.pelota(gata, gatito)
+        for g in (gata, gatito):                 # solo la física
+            g.GUSTO_PELOTA, g.prox_pelota = 0.0, float("inf")
+        for vx, vy in ((300, -300), (-90, 5), (0, 0), (4, -60)):
+            b.lanzar(400, 100, vx, vy)
+            for _ in self.pasar(gata, 400):
+                self.assertTrue(PANTALLA.left() <= b.x <= PANTALLA.right())
+                self.assertTrue(PANTALLA.top() <= b.y <= PANTALLA.bottom())
+            self.assertTrue(b.quieta)
+
+    def test_lanzar_con_el_raton(self):
+        gata, gatito, _ = self.mundo(2)
+        b = self.pelota(gata, gatito)
+
+        def raton(tipo, x, y, boton=Qt.LeftButton):
+            q = QPointF(x, y)
+            ev = QMouseEvent(tipo, QPointF(b.mapFromGlobal(q.toPoint())), q, boton,
+                             Qt.LeftButton, Qt.NoModifier)
+            APP.sendEvent(b, ev)
+
+        x = int(b.x)
+        raton(QEvent.MouseButtonPress, b.x, b.y)
+        raton(QEvent.MouseMove, x, 250, Qt.NoButton)
+        gata.paso()
+        self.assertEqual((b.x, b.y), (x, 250))       # en la mano no se cae
+        espera.sleep(0.15)                       # la sostiene antes de lanzarla
+        for i in range(5):                       # tirón hacia la derecha y arriba
+            espera.sleep(0.015)
+            raton(QEvent.MouseMove, x + i * 12, 300 - i * 6, Qt.NoButton)
+        self.assertEqual((b.x, b.y), (x + 48, 276))
+        raton(QEvent.MouseButtonRelease, x + 48, 276)
+        self.assertGreater(b.vx, 5 * b.esc)
+        self.assertLess(b.vy, -2 * b.esc)
+        self.assertEqual((b.lanzamiento, b.origen), (1, x + 48))
+        raton(QEvent.MouseButtonPress, b.x, b.y)     # un clic: bota
+        raton(QEvent.MouseButtonRelease, b.x, b.y)
+        self.assertEqual(b.lanzamiento, 2)
+        self.assertLess(b.vy, 0)
+
+    def test_traen_la_pelota(self):
+        fue, traida = Counter(), 0
+        for s in range(40):
+            gata, gatito, _ = self.mundo(s, [ventana(0.33)])
+            b = self.pelota(gata, gatito)
+            gata.prox_pelota = gatito.prox_pelota = float("inf")
+            b.lanzar(PANTALLA.width() * 0.3, 200, 15, -6)
+            jugo, giros, antes = set(), 0, (gata.dir, gatito.dir)
+            for _ in self.pasar(gata, 900):
+                for g, n in ((gata, "gata"), (gatito, "gatito")):
+                    if g.juego_pelota:
+                        jugo.add(n)
+                        giros += g.dir != antes[g is gatito]
+                if b.portador is not None:
+                    self.assertEqual(b.portador.juego_pelota, "llevar")
+                    cerca = abs(b.portador.x - PANTALLA.width() * 0.3)
+                    traida += b.portador is gatito and s not in fue and cerca < 60
+                    if cerca < 60:
+                        fue[s] = 1
+                antes = (gata.dir, gatito.dir)
+            self.assertIsNone(b.portador)
+            self.assertIsNone(gatito.juego_pelota)
+            self.assertLess(giros, 60, "tiembla con la pelota")
+            fue.update(jugo)
+        print("van a por la pelota gata/gatito:", fue["gata"], fue["gatito"],
+              "de 40; el gatito la trae", traida)
+        self.assertGreater(fue["gatito"], 30)
+        self.assertLess(fue["gata"], fue["gatito"])
+        self.assertGreater(traida, 10)
+
+    def test_suelta_la_pelota_si_lo_interrumpen(self):
+        gata, gatito, _ = self.mundo(3)
+        b = self.pelota(gata, gatito)
+        b.origen = 100.0
+        for corte in (lambda: gatito.ordenar("sentarse"),
+                      lambda: setattr(gatito, "pulsado", QPoint(0, 0))):
+            self.colocar(gatito, 500, False)
+            gatito.juego_pelota, gatito.fin_pelota = "llevar", Reloj.t + 25
+            b.coger(gatito)
+            corte()
+            for _ in self.pasar(gata, 3):
+                pass
+            self.assertIsNone(b.portador)
+
+    def mover_raton(self, gata, x, y):
+        gata.raton.leer = lambda: (x, y)
+
+    def test_siguen_el_raton_sin_taparlo(self):
+        siguio = Counter()
+        for s in range(20):
+            gata, gatito, _ = self.mundo(s)
+            for g in (gata, gatito):
+                self.colocar(g, 300, False)
+                g.prox_comida = float("inf")
+            encima = juntos = giros = 0
+            antes = (gata.dir, gatito.dir)
+            for i in self.pasar(gata, 400):
+                x = 400 + 150 * M.math.sin(i / 25)
+                self.mover_raton(gata, x, gata.suelos()[0][2] - 50)
+                for j, (g, n) in enumerate(((gata, "gata"), (gatito, "gatito"))):
+                    if g.siguiendo:
+                        siguio[n, s] += 1
+                        giros += g.dir != antes[j]
+                        if g.estado == "jugar":
+                            juntos += 1
+                            encima += abs(g.x - x) < 30 * g.s
+                antes = (gata.dir, gatito.dir)
+            self.assertLess(giros, 60, "tiembla siguiendo el ratón")
+            self.assertLessEqual(encima, juntos * 0.1)
+            for _ in self.pasar(gata, 60):       # quieto: lo dejan
+                pass
+            self.assertFalse(gata.siguiendo or gatito.siguiendo)
+        n = Counter(k for (k, _) in siguio)
+        print("siguen el ratón gata/gatito:", n["gata"], n["gatito"], "de 20")
+        self.assertGreater(n["gatito"], 10)
+        self.assertGreater(n["gata"], 0)
+
+    def test_miran_el_raton_y_se_puede_desactivar(self):
+        gata, gatito, _ = self.mundo(5)
+        for activo in (True, False):
+            for g in (gata, gatito):
+                g.cfg["raton"] = {"activo": activo}
+            visto = set()
+            for i in self.pasar(gata, 40):
+                self.colocar(gata, 600, False)
+                gata.proximo_cambio = float("inf")
+                self.mover_raton(gata, 600 + 8 * (i % 5), 300)
+                visto.add(gata.atento)
+            self.assertEqual("arriba" in visto, activo)
+
+    def test_pelota_oculta_con_los_gatos(self):
+        gata, gatito, a = self.mundo(6, arbol=True)
+        b = self.pelota(gata, gatito)
+        M.CANAL = "prueba-pelota-%d" % os.getpid()
+        mando = M.Mando([gata, gatito], a)
+        mando.ver_gatos(False)
+        self.assertFalse(b.isVisible())
+        mando.lanzar_pelota(QPoint(300, 200))
+        self.assertTrue(b.isVisible() and gata.timer.isActive())
+        mando.ver_gatos(False)
+        mando.servidor.close()
+
+    def test_nada_se_recorta(self):
+        """Todo lo dibujado cabe en su zona visible, también orejas y cola."""
+        cfg = M.cargar_config()
+        gatito = {**cfg, **M.CONFIG_GATITO, **(cfg.get("gatito") or {}), "bebe": True}
+        k, o = 3, 50
+        for nombre, c in (("gata", cfg), ("gatito", gatito)):
+            pal = M.Paleta(c)
+            for estado, (x, y, w, h) in M.ZONAS.items():
+                im = QImage(200 * k, 200 * k, QImage.Format_ARGB32_Premultiplied)
+                im.fill(0)
+                p = QPainter(im)
+                p.scale(k, k)
+                p.translate(o, o)
+                for f in range(22):
+                    M.dibujar_gato(p, pal, estado, f)
+                p.end()
+                b = QRegion(QBitmap.fromImage(im.createAlphaMask())).boundingRect()
+                with self.subTest(gato=nombre, pose=estado):
+                    self.assertGreaterEqual(b.left() / k - o, x - 0.5)
+                    self.assertGreaterEqual(b.top() / k - o, y - 0.5)
+                    self.assertLessEqual((b.right() + 1) / k - o, x + w + 0.5)
+                    self.assertLessEqual((b.bottom() + 1) / k - o, y + h + 0.5)
+
+    def test_solo_la_gata_es_calico(self):
+        cfg = M.cargar_config()
+        self.assertTrue(M.Paleta(cfg).calico)
+        self.assertFalse(M.Paleta({**cfg, **M.CONFIG_GATITO,
+                                   **(cfg.get("gatito") or {})}).calico)
 
 
 if __name__ == "__main__":
