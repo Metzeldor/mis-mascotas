@@ -1,0 +1,2116 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Mis mascotas: una gata tranquila y un gato mediano juguetón en tu escritorio X11.
+
+- Caminan por la barra de tareas, suben a las ventanas cercanas y bajan de ellas.
+- Si uno está sobre una ventana y el otro debajo, el de abajo araña la pantalla.
+- Juegan con el árbol de Navidad (arbol.py) solo cuando pasan a su lado.
+- Clic izquierdo: saltan. Al agarrarlos te miran de frente. Clic derecho: menú.
+
+Requiere PyQt5, wmctrl, xdotool, xprop y xwininfo. Ajustes en config.json.
+Para modificar el código, lee antes AGENTS.md.
+"""
+import json
+import math
+import os
+import random
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import time
+import wave
+
+# ---------------------------------------------------------------------------
+# Wayland: hay que comprobarlo ANTES de crear la QApplication.
+# ---------------------------------------------------------------------------
+ES_WAYLAND = (os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+              or bool(os.environ.get("WAYLAND_DISPLAY")))
+if ES_WAYLAND:
+    # Forzamos XWayland para que Qt pueda posicionar la ventana; aun así,
+    # wmctrl solo verá las ventanas que también corran en XWayland.
+    os.environ["QT_QPA_PLATFORM"] = "xcb"
+
+from PyQt5.QtCore import Qt, QTimer, QPointF, QRectF, QRect, QProcess
+from PyQt5.QtNetwork import QLocalServer, QLocalSocket
+from PyQt5.QtGui import (QCursor, QPainter, QColor, QPen, QPixmap, QPolygonF, QRegion,
+                         QFont, QFontMetrics, QPainterPath, QBrush,
+                         QRadialGradient)
+from PyQt5.QtWidgets import QApplication, QWidget, QMenu, QMessageBox
+
+from arbol import Arbol, MEDIO_U
+
+DIR_APP = os.path.dirname(os.path.abspath(__file__))
+CONFIG_INCLUIDA = os.path.join(DIR_APP, "config.json")
+if os.access(DIR_APP, os.W_OK):
+    RUTA_CONFIG = CONFIG_INCLUIDA
+else:       # instalada en el sistema: cada usuario guarda la suya
+    RUTA_CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME")
+                               or os.path.expanduser("~/.config"),
+                               "gato-escritorio", "config.json")
+    if not os.path.exists(RUTA_CONFIG) and os.path.exists(CONFIG_INCLUIDA):
+        os.makedirs(os.path.dirname(RUTA_CONFIG), exist_ok=True)
+        shutil.copyfile(CONFIG_INCLUIDA, RUTA_CONFIG)
+
+CONFIG_POR_DEFECTO = {
+    "mostrar_texto": True,
+    "texto": "POV: tu escritorio cuando de verdad amas a los gatos",
+    "posicion_texto": "arriba",          # "arriba", "centro" o "abajo"
+    "tamano_texto": 30,
+    "color_texto": "#FFFFFF",
+    "escala": 0,                          # 0 = automática según la pantalla
+    "color_pelaje": "#F5F2EE",
+    "color_panza": "#FFFFFF",
+    "color_ojos": "#7CC4E8",
+    "color_contorno": "",                 # vacío = automático
+    "rayas": False,                       # true = gato atigrado
+    "color_rayas": "",                    # vacío = se calcula del pelaje
+    "parche_ojo": True,
+    "color_parche": "#1E1E22",
+    "peludo": True,
+    "mancha_cola": True,                  # mancha negra en la cola
+    "gatito": {"activo": True},           # ver CONFIG_GATITO
+    "arbol": {"activo": True, "posicion": 0.85, "tamano": 1.0,
+              "luces": "parpadeo"},
+    "velocidad": 1.2,                     # largo del paso
+    "cadencia": 0.75,                     # ritmo de las patas (la gata, pausada)
+    "calma": True,                        # párpados relajados
+    "mancha_cuerpo": False,
+    "sonido": True,
+    "archivo_sonido": "",                 # vacío = maullido generado
+    "intervalo_ms": 60,
+    "refresco_ventanas_ms": 500,
+    "cambio_estado_min_s": 7,
+    "cambio_estado_max_s": 15,
+    "ajuste_barra_titulo_px": 1,
+    "subir_a_ventanas": True,
+    "altura_max_salto": 0.40,             # desde el suelo, en fracción de pantalla
+}
+
+# Valores del gatito (se mezclan con los del gato y con config["gatito"])
+CONFIG_GATITO = {
+    "activo": True,
+    "tamano": 0.7,                        # respecto al gato adulto
+    "color_pelaje": "#F7F4F0",
+    "color_panza": "#FFFFFF",
+    "color_ojos": "#8FD3F2",
+    "parche_ojo": False,
+    "oreja_negra": True,
+    "mancha_cola": "negra",               # "negra" (entera), "punta", true o false
+    "delgadez": 0.76,                     # grosor del cuerpo (1 = como la gata)
+    "mancha_cuerpo": True,                # manchita negra en el lomo
+    "velocidad": 1.9,
+    "cadencia": 1.5,
+    "calma": False,
+    "cambio_estado_min_s": 2,
+    "cambio_estado_max_s": 5,
+    "tono_maullido": 1.6,
+}
+
+# Caja del sprite en "unidades" (se escala con config.escala).
+# El gato se dibuja en 100x80 unidades; el lienzo añade un margen para que la
+# cola y las orejas nunca se corten.
+MARGEN_U = 12.0
+ANCHO_U, ALTO_U = 100.0 + 2 * MARGEN_U, 80.0 + MARGEN_U + 5
+PIES_U = 78.0 + MARGEN_U
+EXTRA_U = {"rascar": 28.0}      # altura añadida al lienzo cuando se pone de pie
+
+
+def cargar_config():
+    cfg = dict(CONFIG_POR_DEFECTO)
+    try:
+        with open(RUTA_CONFIG, encoding="utf-8") as f:
+            cfg.update(json.load(f))
+    except FileNotFoundError:
+        with open(RUTA_CONFIG, "w", encoding="utf-8") as f:
+            json.dump(CONFIG_POR_DEFECTO, f, ensure_ascii=False, indent=2)
+    except Exception as e:  # JSON roto: seguimos con los valores por defecto
+        print(f"[gato] config.json no válido ({e}); uso valores por defecto",
+              file=sys.stderr)
+    return cfg
+
+
+# ---------------------------------------------------------------------------
+# Dibujo del gato con QPainter (sin imágenes externas)
+# ---------------------------------------------------------------------------
+class Paleta:
+    def __init__(self, cfg):
+        self.pelo = QColor(cfg["color_pelaje"])
+        self.panza = QColor(cfg["color_panza"])
+        self.ojos = QColor(cfg["color_ojos"])
+        self.rayas = None
+        if cfg.get("rayas", True):
+            self.rayas = (QColor(cfg["color_rayas"]) if cfg.get("color_rayas")
+                          else self.pelo.darker(145))
+        if cfg.get("color_contorno"):
+            self.contorno = QColor(cfg["color_contorno"])
+        elif self.pelo.lightness() > 200:      # pelaje claro: gris cálido
+            self.contorno = QColor("#6F6862")
+        else:
+            self.contorno = self.pelo.darker(300)
+        self.parche = (QColor(cfg.get("color_parche") or "#1E1E22")
+                       if cfg.get("parche_ojo") else None)
+        self.peludo = bool(cfg.get("peludo", True))
+        mancha = cfg.get("mancha_cola", True)
+        self.mancha_cola = (QColor(cfg.get("color_parche") or "#1E1E22")
+                            if mancha else None)
+        self.mancha_modo = mancha if mancha in ("punta", "negra") else "mancha"
+        self.mancha_cuerpo = (QColor(cfg.get("color_parche") or "#1E1E22")
+                              if cfg.get("mancha_cuerpo") else None)
+        self.calma = bool(cfg.get("calma"))
+        self.oreja_negra = (QColor(cfg.get("color_parche") or "#1E1E22")
+                            if cfg.get("oreja_negra") else None)
+        # Proporciones de bebé: cabezota, ojazos, cola corta, patitas grandes
+        self.bebe = bool(cfg.get("bebe"))
+        self.k_cabeza = 1.18 if self.bebe else 1.0
+        self.fino = float(cfg.get("delgadez", 1.0))   # cuerpo
+        self.fino_pata = (1 + self.fino) / 2          # las patas, la mitad
+        self.k_ojos = 1.22 if self.bebe else 1.0
+        self.k_cola = (0.72, 0.8) if self.bebe else (1.0, 1.0)   # largo, grosor
+        self.k_pies = 1.18 if self.bebe else 1.0
+        # Distancia que recorre el gato mientras una pata está apoyada (en
+        # unidades del sprite): así la pata en el suelo no "patina".
+        self.zancada = float(cfg.get("velocidad", 2.2)) * PASO_FRAMES * APOYO
+        self.lejos = self.pelo.darker(112)      # patas del lado de atrás
+        self.sombra = self.pelo.darker(110)
+        self.rosa = QColor("#F4A3AE")
+        self.rubor = QColor(244, 150, 165, 110)
+        self.lengua = QColor("#E8607A")
+
+
+def _pluma(color, ancho, cap=Qt.RoundCap):
+    pen = QPen(color, ancho, Qt.SolidLine, cap)
+    pen.setJoinStyle(Qt.RoundJoin)
+    return pen
+
+
+def _relleno(pal, cx, cy, rx, ry, color=None):
+    """Degradado suave para dar volumen (luz arriba a la izquierda)."""
+    base = color or pal.pelo
+    g = QRadialGradient(QPointF(cx - rx * 0.3, cy - ry * 0.45), max(rx, ry) * 1.35)
+    g.setColorAt(0.0, base.lighter(106))
+    g.setColorAt(0.65, base)
+    g.setColorAt(1.0, base.darker(112))
+    return QBrush(g)
+
+
+def forma_peluda(cx, cy, rx, ry, mechones, amp, peludo=True, giro_fase=0.0):
+    """Elipse con borde de mechones (pelo) en lugar de una curva lisa."""
+    path = QPainterPath()
+    if not peludo or amp <= 0:
+        path.addEllipse(QPointF(cx, cy), rx, ry)
+        return path
+    paso = 2 * math.pi / mechones
+
+    def pt(a, k):
+        return QPointF(cx + rx * k * math.cos(a), cy + ry * k * math.sin(a))
+
+    a = giro_fase
+    path.moveTo(pt(a, 1 - amp * 0.4))
+    for _ in range(mechones):
+        # mechón curvado: sube hasta una punta desplazada y vuelve a la base
+        path.quadTo(pt(a + paso * 0.25, 1 + amp * 0.9), pt(a + paso * 0.62, 1 + amp))
+        path.quadTo(pt(a + paso * 0.78, 1 + amp * 0.1), pt(a + paso, 1 - amp * 0.4))
+        a += paso
+    path.closeSubpath()
+    return path
+
+
+def dibujar_bola(p, pal, cx, cy, rx, ry, mechones=22, amp=0.07, color=None,
+                 giro=0.0):
+    if pal.fino != 1.0:            # caderas más finas, apoyadas igual
+        cy += ry * (1 - pal.fino_pata)
+        rx, ry = rx * pal.fino_pata, ry * pal.fino_pata
+    p.save()
+    p.translate(cx, cy)
+    p.rotate(giro)
+    p.setPen(_pluma(pal.contorno, 1.5))
+    p.setBrush(_relleno(pal, 0, 0, rx, ry, color))
+    p.drawPath(forma_peluda(0, 0, rx, ry, mechones, amp, pal.peludo))
+    p.restore()
+
+
+def dibujar_cabeza(p, pal, cx, cy, ojos="abiertos", giro=0.0, lengua=False,
+                   frente=False, mirada=(0.0, 0.0)):
+    """Cabeza en tres cuartos; con frente=True es simétrica y te mira a ti."""
+    ojo_izq, ojo_der, nx = (-6.8, 6.8, 0.0) if frente else (-5.0, 8.0, 1.5)
+    p.save()
+    p.translate(cx, cy)
+    p.rotate(giro)
+    if pal.k_cabeza != 1.0:
+        p.translate(0, -2.5)
+        p.scale(pal.k_cabeza, pal.k_cabeza)
+    borde = _pluma(pal.contorno, 1.5)
+    # Orejas (redondeadas, con mechón interior)
+    for sx in (-1, 1):
+        oreja = QPainterPath(QPointF(sx * 3.5, -10.5))
+        oreja.quadTo(QPointF(sx * 10, -23), QPointF(sx * 13.5, -21))
+        oreja.quadTo(QPointF(sx * 16, -12), QPointF(sx * 15, -4))
+        oreja.closeSubpath()
+        negra = pal.oreja_negra is not None and sx == 1
+        p.setPen(borde)
+        p.setBrush(pal.oreja_negra if negra else pal.pelo)
+        p.drawPath(oreja)
+        p.setPen(Qt.NoPen)
+        p.setBrush(pal.rosa.darker(160) if negra else pal.rosa)
+        dentro = QPainterPath(QPointF(sx * 6.5, -10.5))
+        dentro.quadTo(QPointF(sx * 10.5, -19), QPointF(sx * 12.6, -18))
+        dentro.quadTo(QPointF(sx * 13.8, -12), QPointF(sx * 13.4, -7))
+        dentro.closeSubpath()
+        p.drawPath(dentro)
+        if pal.peludo:  # pelitos saliendo de la oreja
+            p.setPen(_pluma(pal.pelo.lighter(103), 0.9))
+            for k in range(3):
+                p.drawLine(QPointF(sx * (10.5 + k), -8.5 - k * 0.6),
+                           QPointF(sx * (8.2 + k * 1.3), -14.5 - k * 1.5))
+    # Mofletes peludos a los lados
+    p.setPen(borde)
+    p.setBrush(pal.pelo)
+    for sx in (-1, 1):
+        mof = QPolygonF([QPointF(sx * 13, -1), QPointF(sx * 20.5, 3),
+                         QPointF(sx * 15.5, 4.5), QPointF(sx * 19.5, 8.5),
+                         QPointF(sx * 12, 9)])
+        if pal.peludo:
+            p.drawPolygon(mof)
+    # Cara redonda y gordita
+    cara = forma_peluda(0, 0, 17, 14.2, 18, 0.05, pal.peludo, 0.3)
+    p.setBrush(_relleno(pal, 0, 0, 17, 14))
+    p.drawPath(cara)
+    # Parche negro alrededor de un ojo
+    if pal.parche is not None:
+        p.save()
+        p.setClipPath(cara)
+        p.setPen(Qt.NoPen)
+        p.setBrush(pal.parche)
+        p.drawPath(forma_peluda(ojo_der + 0.8, -3.0, 8.0, 7.6, 13, 0.08, True, 1.0))
+        p.restore()
+    # Rayas de la frente (solo si el gato es atigrado)
+    if pal.rayas is not None:
+        p.setPen(_pluma(pal.rayas, 1.9))
+        for dx in (-4, 0, 4):
+            p.drawLine(QPointF(dx + 1, -13.5), QPointF(dx * 0.75 + 1, -9))
+    # Hocico claro y rubor
+    p.setPen(Qt.NoPen)
+    p.setBrush(pal.panza)
+    p.drawEllipse(QPointF(nx, 5.8), 7.2, 5.0)
+    p.setBrush(pal.rubor)
+    p.drawEllipse(QPointF(nx - 11.2, 5), 3.2, 2.0)
+    p.drawEllipse(QPointF(nx + 11.2, 5), 3.2, 2.0)
+    # Ojos grandes
+    for ex in (ojo_izq, ojo_der):
+        sobre_parche = pal.parche is not None and ex > 0
+        trazo = _pluma(QColor(15, 15, 18) if sobre_parche else pal.contorno, 1.3)
+        p.setPen(trazo)
+        if ojos == "abiertos":
+            k = pal.k_ojos
+            p.setBrush(pal.ojos)
+            p.drawEllipse(QPointF(ex, -1.8), 3.4 * k, 3.8 * k)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(25, 20, 15))
+            if frente:     # pupilas dilatadas y centradas: te mira
+                p.drawEllipse(QPointF(ex + mirada[0], -1.6 + mirada[1]),
+                              2.2 * k, (2.8 - abs(mirada[1]) * 0.4) * k)
+            elif pal.bebe:   # pupilas redondas y grandes
+                p.drawEllipse(QPointF(ex + 0.3, -1.4), 2.3, 2.8)
+            else:
+                p.drawEllipse(QPointF(ex + 0.3, -1.6), 1.3, 3.0)
+            p.setBrush(Qt.white)
+            p.drawEllipse(QPointF(ex + 1.3, -3.2), 1.0, 1.0)
+            p.drawEllipse(QPointF(ex - 1.0, 0.2), 0.5, 0.5)
+            if pal.calma and not frente:   # párpado a media asta: mirada serena
+                p.save()
+                ojo = QPainterPath()
+                ojo.addEllipse(QPointF(ex, -1.8), 3.9 * k, 4.3 * k)
+                p.setClipPath(ojo, Qt.IntersectClip)
+                p.setBrush(pal.parche if sobre_parche else pal.pelo)
+                parpado = QPainterPath(QPointF(ex - 5, -9))
+                parpado.lineTo(QPointF(ex + 5, -9))
+                parpado.lineTo(QPointF(ex + 4.2, -2.2))
+                parpado.quadTo(QPointF(ex, -5.8), QPointF(ex - 4.2, -2.2))
+                p.drawPath(parpado)
+                p.restore()
+                p.setPen(_pluma(QColor(120, 120, 128) if sobre_parche
+                                else pal.contorno, 1.3))
+                linea = QPainterPath(QPointF(ex - 3.9, -2.3))
+                linea.quadTo(QPointF(ex, -5.8), QPointF(ex + 3.9, -2.3))
+                p.setBrush(Qt.NoBrush)
+                p.drawPath(linea)
+        else:
+            if sobre_parche:
+                trazo = _pluma(QColor(200, 200, 205), 1.3)
+                p.setPen(trazo)
+            p.setBrush(Qt.NoBrush)
+            path = QPainterPath(QPointF(ex - 3.2, -1.6))
+            if ojos == "felices":        # ^ ^
+                path.quadTo(QPointF(ex, -5.4), QPointF(ex + 3.2, -1.6))
+            else:                         # cerrados ‿ ‿
+                path.quadTo(QPointF(ex, 1.4), QPointF(ex + 3.2, -1.6))
+            p.drawPath(path)
+    # Nariz, boca y lengua
+    p.setPen(_pluma(pal.contorno, 0.9))
+    p.setBrush(pal.rosa)
+    p.drawPolygon(QPolygonF([QPointF(nx - 1.9, 3.4), QPointF(nx + 1.9, 3.4),
+                             QPointF(nx, 5.2)]))
+    if lengua:
+        p.setBrush(pal.lengua)
+        p.drawEllipse(QPointF(nx, 8.6), 1.7, 2.0)
+    p.setBrush(Qt.NoBrush)
+    boca = QPainterPath(QPointF(nx - 3.2, 6.5))
+    boca.quadTo(QPointF(nx - 1.6, 8.1), QPointF(nx, 5.3))
+    boca.quadTo(QPointF(nx + 1.6, 8.1), QPointF(nx + 3.2, 6.5))
+    p.drawPath(boca)
+    # Bigotes
+    p.setPen(_pluma(pal.contorno.lighter(120), 0.6))
+    for lado in (-1, 1):
+        for k in (-1, 1):
+            p.drawLine(QPointF(nx + lado * 6, 5 + k * 0.6),
+                       QPointF(nx + lado * 18, 4 + k * 2.6))
+    p.restore()
+
+
+def dibujar_cola(p, pal, a, c1, c2, b):
+    """Cola esponjosa: círculos solapados a lo largo de una curva."""
+    largo, grosor = pal.k_cola
+    if largo != 1.0:
+        c1, c2, b = [(a[0] + (q[0] - a[0]) * largo, a[1] + (q[1] - a[1]) * largo)
+                     for q in (c1, c2, b)]
+    pts = []
+    for i in range(15):
+        t = i / 14
+        u = 1 - t
+        x = u ** 3 * a[0] + 3 * u * u * t * c1[0] + 3 * u * t * t * c2[0] + t ** 3 * b[0]
+        y = u ** 3 * a[1] + 3 * u * u * t * c1[1] + 3 * u * t * t * c2[1] + t ** 3 * b[1]
+        r = (4.0 + 3.2 * math.sin(math.pi * min(1.0, t * 1.15)) + 0.8 * t) * grosor
+        pts.append((x, y, r))
+    p.setPen(Qt.NoPen)
+    p.setBrush(pal.contorno)
+    for x, y, r in pts:
+        p.drawEllipse(QPointF(x, y), r + 1.3, r + 1.3)
+    negra = pal.mancha_cola is not None and pal.mancha_modo == "negra"
+    base = pal.mancha_cola if negra else pal.pelo
+    p.setBrush(base)
+    for x, y, r in pts:
+        p.drawEllipse(QPointF(x, y), r, r)
+    if pal.peludo:   # brillo suave a lo largo de la cola
+        p.setBrush(QColor("#3A3A42") if negra else pal.pelo.lighter(104))
+        for x, y, r in pts[1:-1]:
+            p.drawEllipse(QPointF(x - r * 0.25, y - r * 0.25), r * 0.5, r * 0.5)
+    if pal.mancha_cola is not None and not negra:    # mancha negra irregular
+        p.setBrush(pal.mancha_cola)
+        for i, (x, y, r) in enumerate(pts):
+            if pal.mancha_modo == "punta":
+                if i >= 11:
+                    p.drawEllipse(QPointF(x, y), r, r)
+                continue
+            if i in (8, 9):
+                p.drawEllipse(QPointF(x + 0.6, y), r * 0.92, r * 0.92)
+            elif i in (7, 10):
+                p.drawEllipse(QPointF(x + 1.2, y - 0.4), r * 0.55, r * 0.6)
+    if pal.rayas is not None:
+        p.setBrush(pal.rayas)
+        for x, y, r in pts[3::3]:
+            p.drawEllipse(QPointF(x, y), r * 0.75, r * 0.55)
+    if pal.peludo:   # mechones en la punta
+        x, y, r = pts[-1]
+        p.setPen(_pluma(pal.contorno, 1.1))
+        p.setBrush(pal.mancha_cola if (pal.mancha_cola is not None
+                                       and pal.mancha_modo == "punta") else base)
+        p.drawPath(forma_peluda(x, y, r + 0.6, r + 0.6, 7, 0.22, True))
+
+
+PASO_FRAMES = 16     # fotogramas de un ciclo de paso (~1 s a 60 ms): paso pausado
+APOYO = 0.62         # fracción del ciclo con la pata en el suelo
+SUELO_U = 78.0
+PIE_Y = SUELO_U - 2.4   # centro de los deditos cuando la pata apoya
+
+
+def _curva(claves, u):
+    """Interpola suavemente (coseno) entre fotogramas clave [(u, valor), ...]."""
+    u %= 1.0
+    for (u0, v0), (u1, v1) in zip(claves, claves[1:]):
+        if u0 <= u <= u1:
+            k = (u - u0) / (u1 - u0) if u1 > u0 else 0.0
+            k = (1 - math.cos(math.pi * k)) / 2
+            return v0 + (v1 - v0) * k
+    return claves[-1][1]
+
+
+# Ángulo del tramo final (metatarso / metacarpo) respecto a la vertical, en
+# radianes; positivo = la patita por delante de la articulación.
+# Fase 0 = la pata toca el suelo; APOYO = despega.
+ANG_TRASERA = [(0.0, 0.30), (0.30, 0.05), (0.55, -0.35), (0.62, -0.60),
+               (0.74, -1.15), (0.86, -0.55), (0.95, 0.22), (1.0, 0.30)]
+ANG_DELANTERA = [(0.0, 0.12), (0.30, 0.0), (0.52, -0.15), (0.62, -0.65),
+                 (0.71, -1.85), (0.80, -1.25), (0.90, 0.45), (1.0, 0.12)]
+
+
+def pie_en_ciclo(fase, cadera_x, zancada, alza):
+    """Posición de la patita: en apoyo queda clavada mientras el cuerpo avanza;
+    en vuelo describe un arco hacia delante."""
+    fase %= 1.0
+    if fase < APOYO:
+        u = fase / APOYO
+        return cadera_x + zancada * (0.5 - u), PIE_Y
+    u = (fase - APOYO) / (1 - APOYO)
+    suave = u * u * (3 - 2 * u)
+    return (cadera_x - zancada * 0.5 + zancada * suave,
+            PIE_Y - alza * math.sin(math.pi * min(1.0, u * 1.08)))
+
+
+def _ik(ax, ay, bx, by, l1, l2, hacia_delante):
+    """Articulación intermedia entre (ax,ay) y (bx,by) con tramos l1 y l2."""
+    dx, dy = bx - ax, by - ay
+    d = max(1e-3, min(math.hypot(dx, dy), l1 + l2 - 0.05))
+    a = math.atan2(dy, dx)
+    alfa = math.acos(max(-1.0, min(1.0, (l1 * l1 + d * d - l2 * l2) / (2 * l1 * d))))
+    ang = a - alfa if hacia_delante else a + alfa
+    return ax + l1 * math.cos(ang), ay + l1 * math.sin(ang)
+
+
+def dibujar_pata_felina(p, pal, hx, hy, fase, zancada, trasera, color=None):
+    """Pata digitígrada de gato.
+    Trasera: muslo -> rodilla (hacia delante) -> corvejón (hacia atrás) -> metatarso.
+    Delantera: hombro -> codo (hacia atrás) -> muñeca -> metacarpo corto."""
+    color = color or pal.pelo
+    if trasera:
+        l1, l2, l3, alza = 8.0, 8.8, 7.0, 3.6
+        theta = _curva(ANG_TRASERA, fase)
+    else:
+        l1, l2, l3, alza = 8.0, 13.2, 4.2, 4.6
+        theta = _curva(ANG_DELANTERA, fase)
+    px, py = pie_en_ciclo(fase, hx, zancada, alza)
+    jx, jy = px - l3 * math.sin(theta), py - l3 * math.cos(theta)   # corvejón / muñeca
+    kx, ky = _ik(hx, hy, jx, jy, l1, l2, hacia_delante=trasera)     # rodilla / codo
+    apoyada = (fase % 1.0) < APOYO
+    giro_pie = 0.0 if apoyada else math.degrees(-theta) * 0.8
+
+    # Formas de la pata: (tipo, datos, grosor)
+    formas = []
+    if trasera:
+        # muslo grueso y peludo que se funde con la cadera
+        mx, my = (hx + kx) / 2, (hy + ky) / 2
+        ang = math.degrees(math.atan2(ky - hy, kx - hx))
+        formas.append(("elipse", (mx, my, l1 / 2 + 3.5, 6.2 * pal.fino, ang)))
+        formas.append(("trazo", [(kx, ky), (jx, jy)], 7.4))
+        formas.append(("trazo", [(jx, jy), (px, py)], 5.6))
+    else:
+        formas.append(("trazo", [(hx, hy), (kx, ky)], 8.6, "sin_contorno"))
+        formas.append(("trazo", [(kx, ky), (jx, jy)], 7.0))
+        formas.append(("trazo", [(jx, jy), (px, py)], 6.0))
+    formas.append(("pie", (px, py, giro_pie)))
+
+    def pintar(contorno):
+        extra = 2.8 if contorno else 0.0
+        col = pal.contorno if contorno else color
+        for f in formas:
+            if contorno and f[-1] == "sin_contorno":
+                continue
+            if f[0] == "trazo":
+                path = QPainterPath(QPointF(*f[1][0]))
+                for pt in f[1][1:]:
+                    path.lineTo(QPointF(*pt))
+                p.setPen(_pluma(col, f[2] * pal.fino_pata + extra))
+                p.setBrush(Qt.NoBrush)
+                p.drawPath(path)
+            else:
+                x, y, rx_, ry_, ang = (f[1] if f[0] == "elipse"
+                                       else (f[1][0] + 1.0, f[1][1], 4.6 * pal.k_pies,
+                                             2.6 * pal.k_pies, f[1][2]))
+                p.save()
+                p.translate(x, y)
+                p.rotate(ang)
+                p.setPen(Qt.NoPen)
+                p.setBrush(col)
+                p.drawEllipse(QPointF(0, 0), rx_ + extra / 2, ry_ + extra / 2)
+                p.restore()
+
+    pintar(True)
+    pintar(False)
+    # detalles de la patita: deditos y, con la muñeca doblada, almohadillas rosas
+    p.save()
+    p.translate(px + 1.0, py)
+    p.rotate(giro_pie)
+    p.setPen(_pluma(pal.contorno, 0.8))
+    for ddx in (-0.4, 2.4):
+        p.drawLine(QPointF(ddx, 2.4), QPointF(ddx, 0.6))
+    if not apoyada and theta < -1.0:
+        p.setPen(Qt.NoPen)
+        p.setBrush(pal.rosa)
+        p.drawEllipse(QPointF(1.0, 1.6), 2.2, 1.0)
+    p.restore()
+    if pal.peludo and trasera:   # mechones en la parte de atrás del muslo
+        p.setPen(_pluma(pal.contorno, 1.0))
+        ang = math.atan2(ky - hy, kx - hx) + math.pi / 2
+        for k in (0.3, 0.6):
+            bx = hx + (kx - hx) * k + math.cos(ang) * 6.6
+            by = hy + (ky - hy) * k + math.sin(ang) * 6.6
+            p.drawLine(QPointF(bx, by), QPointF(bx - 1.6, by + 1.4))
+
+
+def dibujar_pata(p, pal, x, y, largo, angulo=0.0, color=None):
+    """Pata corta y regordeta que cuelga desde (x, y); angulo>0 = hacia atrás."""
+    p.save()
+    p.translate(x, y)
+    p.rotate(angulo)
+    p.scale(pal.fino_pata, 1.0)
+    p.setPen(_pluma(pal.contorno, 1.4))
+    p.setBrush(color or pal.pelo)
+    p.drawRoundedRect(QRectF(-4.3, -3, 8.6, largo + 3), 4.2, 4.2)
+    p.drawEllipse(QPointF(0.8, largo - 1.6), 5.2, 3.3)       # patita
+    p.setPen(_pluma(pal.contorno, 0.8))
+    for dx in (-1.2, 2.2):                                    # deditos
+        p.drawLine(QPointF(dx, largo - 0.2), QPointF(dx, largo - 2.4))
+    p.restore()
+
+
+def dibujar_cuerpo(p, pal, cx, cy, rx, ry, giro=0.0, rayas=3,
+                   mancha=(-0.34, -0.42)):
+    if pal.bebe:
+        rx, ry = rx * 0.94, ry * 1.04
+    if pal.fino != 1.0:
+        if rx > ry:                # tumbado o andando: menos barriga
+            if cy + ry > 76:       # apoyado: sigue tocando el suelo
+                cy += ry * (1 - pal.fino)
+            ry *= pal.fino
+        else:                      # sentado o de frente: más estrecho
+            rx *= pal.fino
+    p.save()
+    p.translate(cx, cy)
+    p.rotate(giro)
+    p.setPen(_pluma(pal.contorno, 1.5))
+    p.setBrush(_relleno(pal, 0, 0, rx, ry))
+    cuerpo = forma_peluda(0, 0, rx, ry, 26, 0.055, pal.peludo, 0.15)
+    p.drawPath(cuerpo)
+    p.save()
+    p.setClipPath(cuerpo)
+    p.setPen(Qt.NoPen)
+    p.setBrush(pal.panza)          # barriguita clara y redonda
+    p.drawEllipse(QPointF(rx * 0.08, ry * 0.62), rx * 0.66, ry * 0.5)
+    p.restore()
+    if pal.rayas is not None:
+        p.setPen(_pluma(pal.rayas, 2.4))
+        for i in range(rayas):
+            x = -rx * 0.45 + i * rx * 0.38
+            p.drawLine(QPointF(x, -ry * 0.98), QPointF(x - 1.2, -ry * 0.4))
+    if pal.peludo:                 # trazos de pelo para dar textura
+        p.setPen(_pluma(pal.sombra, 0.8))
+        for i in range(5):
+            x = -rx * 0.6 + i * rx * 0.3
+            p.drawLine(QPointF(x, -ry * 0.55), QPointF(x - 1.8, -ry * 0.3))
+    if pal.mancha_cuerpo is not None:
+        p.setClipPath(cuerpo)
+        p.setPen(Qt.NoPen)
+        p.setBrush(pal.mancha_cuerpo)
+        p.drawPath(forma_peluda(rx * mancha[0], ry * mancha[1], 5.6, 4.4, 10,
+                                0.10, True, 0.7))
+    p.restore()
+
+
+def dibujar_pechera(p, pal, cx, cy, rx, ry):
+    """Mechón de pelo en el pecho."""
+    rx, ry = rx * pal.fino, ry * pal.fino_pata
+    p.setPen(Qt.NoPen)
+    p.setBrush(pal.panza)
+    p.drawPath(forma_peluda(cx, cy, rx, ry, 9, 0.16 if pal.peludo else 0,
+                            pal.peludo, 0.4))
+
+
+def dibujar_frente(p, pal, f):
+    """En brazos: cuerpo y cara de frente, mirándote, con las patas colgando."""
+    v = (0.0, 1.0, 0.0, -1.0)[f % 4]               # balanceo suave
+    k = pal.fino_pata * (0.94 if pal.bebe else 1.0)
+    # la cola asoma por detrás, hacia un lado
+    dibujar_cola(p, pal, (59, 66), (76, 72), (84 + v, 60), (80 + 3 * v, 45 + v))
+    # patas traseras, abiertas, con las almohadillas hacia ti
+    for lado in (-1, 1):
+        dibujar_pata(p, pal, 50 + lado * 10 * k, 64, 13, -lado * 14 + v * 4)
+    dibujar_cuerpo(p, pal, 50, 53, 17.5, 18.5, rayas=0, mancha=(0.28, 0.56))
+    for lado in (-1, 1):
+        ang = math.radians(-lado * 14 + v * 4)
+        x = 50 + lado * 10 * k - 12 * math.sin(ang)
+        y = 64 + 12 * math.cos(ang)
+        p.setPen(_pluma(pal.contorno, 1.2))
+        p.setBrush(pal.pelo)
+        p.drawEllipse(QPointF(x, y), 5.6, 4.8)
+        p.setPen(Qt.NoPen)
+        p.setBrush(pal.rosa)
+        p.drawEllipse(QPointF(x, y + 1.2), 2.3, 1.7)
+        for d in (-2.7, 0.0, 2.7):
+            p.drawEllipse(QPointF(x + d, y - 1.9 + abs(d) * 0.25), 0.95, 0.95)
+    dibujar_pechera(p, pal, 50, 45, 9, 9)
+    # patas delanteras recogidas delante del pecho
+    for lado in (-1, 1):
+        dibujar_pata(p, pal, 50 + lado * 10.5 * k, 46, 13, lado * 8 + v * 5)
+    dibujar_cabeza(p, pal, 50, 27, giro=v * 2, frente=True,
+                   ojos="cerrados" if f >= 8 else "abiertos")
+
+
+def dibujar_rascar(p, pal, f):
+    """De pie contra la pantalla, mirando hacia arriba y arañando el cristal."""
+    t = (f % 8) / 8
+    alto, bajo = -19.0, 5.0                         # recorrido de las zarpas
+
+    def zarpa(lado):
+        """(x, y, bajando): baja deprisa arañando y sube más despacio."""
+        u = (t + (0.5 if lado > 0 else 0.0)) % 1.0
+        if u < 0.5:
+            return lado * 22, alto + (bajo - alto) * (u / 0.5), True, u / 0.5
+        return lado * 22, bajo + (alto - bajo) * ((u - 0.5) / 0.5), False, (u - 0.5) / 0.5
+
+    vaiven = math.sin(2 * math.pi * t)
+    zarpas = [(50 + x, y, baja, k, lado) for lado in (-1, 1)
+              for x, y, baja, k in (zarpa(lado),)]
+    # marcas en el cristal: crecen al bajar la zarpa y se borran al subir
+    for x, y, baja, k, lado in zarpas:
+        fin = y if baja else bajo
+        alfa = 1.0 if baja else max(0.0, 1 - k * 1.15)
+        for d in (-3.4, 0.0, 3.4):
+            a, b = QPointF(x + d + 1.4, alto - 8 + abs(d)), QPointF(x + d, fin - 3)
+            p.setPen(_pluma(QColor(20, 24, 34, int(150 * alfa)), 2.2))
+            p.drawLine(a, b)
+            p.setPen(_pluma(QColor(255, 255, 255, int(235 * alfa)), 1.1))
+            p.drawLine(a, b)
+    ancho = pal.fino_pata * (0.94 if pal.bebe else 1.0)
+    dibujar_cola(p, pal, (57, 68), (74, 76), (84, 66), (82 + 2.5 * vaiven, 50))
+    for lado in (-1, 1):                            # de puntillas
+        dibujar_pata(p, pal, 50 + lado * 9.5 * ancho, 62, 15, -lado * 5)
+    dibujar_cuerpo(p, pal, 50 + vaiven * 0.6, 49, 16, 23, giro=vaiven * 1.5,
+                   rayas=0, mancha=(0.30, 0.42))
+    dibujar_pechera(p, pal, 50, 42, 9, 10)
+    dibujar_cabeza(p, pal, 50 + vaiven * 0.8, 20, giro=vaiven * 2, frente=True,
+                   mirada=(0.0, -1.3))
+    # brazos estirados, con las almohadillas contra el cristal
+    for x, y, baja, k, lado in zarpas:
+        hombro = QPointF(50 + lado * 12 * ancho, 40)
+        codo = QPointF(50 + lado * 23, 26 + (y - alto) * 0.3)
+        brazo = QPainterPath(hombro)
+        brazo.quadTo(codo, QPointF(x, y))
+        p.setBrush(Qt.NoBrush)
+        g = 8.2 * pal.fino_pata
+        p.setPen(_pluma(pal.contorno, g + 2.8))
+        p.drawPath(brazo)
+        p.setPen(_pluma(pal.pelo, g))
+        p.drawPath(brazo)
+        for d in (-3.0, 0.0, 3.0):                  # uñas
+            p.setPen(_pluma(pal.contorno, 1.5))
+            p.drawLine(QPointF(x + d, y - 3.5), QPointF(x + d * 1.15, y - 7.2))
+        p.setPen(_pluma(pal.contorno, 1.3))
+        p.setBrush(pal.pelo)
+        p.drawEllipse(QPointF(x, y), 5.9, 5.2)
+        p.setPen(Qt.NoPen)
+        p.setBrush(pal.rosa)
+        p.drawEllipse(QPointF(x, y + 1.3), 2.4, 1.8)
+        for d in (-2.8, 0.0, 2.8):
+            p.drawEllipse(QPointF(x + d, y - 2.1 + abs(d) * 0.25), 1.0, 1.0)
+
+
+def dibujar_gato(p, pal, estado, f):
+    """Dibuja el gato mirando a la derecha en la caja de 100x80 unidades."""
+    if estado == "frente":
+        dibujar_frente(p, pal, f)
+
+    elif estado == "rascar":
+        dibujar_rascar(p, pal, f)
+
+    elif estado == "caminar":
+        t = (f % PASO_FRAMES) / PASO_FRAMES
+        z = pal.zancada
+        # Paso lateral del gato: trasera izq (0) -> delantera izq (1/4) ->
+        # trasera der (1/2) -> delantera der (3/4).
+        fases = {"tras_cerca": t, "del_cerca": t + 0.25,
+                 "tras_lejos": t + 0.5, "del_lejos": t + 0.75}
+
+        def empuje(fase):
+            """Cuánto sube la cintura/hombro: máximo a mitad del apoyo."""
+            fase %= 1.0
+            return math.sin(math.pi * fase / APOYO) if fase < APOYO else -0.3
+
+        # Omóplatos y caderas suben y bajan por separado: el lomo "rueda".
+        hombro = 0.9 * (empuje(fases["del_cerca"]) + empuje(fases["del_lejos"])) / 2
+        cadera = 0.8 * (empuje(fases["tras_cerca"]) + empuje(fases["tras_lejos"])) / 2
+        inclin = (cadera - hombro) * 1.6           # cabeceo del cuerpo (grados)
+        bob = (hombro + cadera) / 2
+        osc = math.sin(2 * math.pi * t)
+
+        def pata(nombre, lejos):
+            tras = nombre.startswith("tras")
+            if tras:
+                hx, hy = (33 if lejos else 29), 57 - cadera
+            else:
+                hx, hy = (63 if lejos else 59), 51 - hombro
+            dibujar_pata_felina(p, pal, hx, hy, fases[nombre], z, tras,
+                                pal.lejos if lejos else None)
+
+        pata("tras_lejos", True)
+        pata("del_lejos", True)
+        # Cola alta con la punta curvada en gancho, meciéndose despacio
+        dibujar_cola(p, pal, (22, 47 - cadera), (8, 40 + osc),
+                     (8 + 2 * osc, 14), (18 + 3 * osc, 9))
+        dibujar_cuerpo(p, pal, 47, 51 - bob, 28, 16.5, giro=inclin)
+        # Omóplato que asoma en el lomo al apoyar la pata delantera
+        p.setPen(Qt.NoPen)
+        p.setBrush(pal.pelo)
+        p.drawEllipse(QPointF(60, 39.5 - hombro * 1.4), 6.5, 3.2)
+        pata("tras_cerca", False)
+        pata("del_cerca", False)
+        dibujar_pechera(p, pal, 68, 51 - hombro, 7, 9)
+        # La cabeza se mantiene estable, como hacen los gatos al acechar
+        dibujar_cabeza(p, pal, 77, 37 - hombro * 0.35, giro=osc * 1.2 - 2)
+
+    elif estado == "acecho":
+        meneo = (0.0, 1.6, 0.0, -1.6)[f % 4]
+        dibujar_cola(p, pal, (24, 64), (12, 63), (5, 61 + meneo * 1.5),
+                     (-1, 57 + meneo * 2.5))
+        dibujar_pata(p, pal, 64, 70, 16, -90, pal.lejos)
+        dibujar_bola(p, pal, 30 + meneo * 0.6, 62, 14, 12.5, 16, 0.07)   # trasero en alto
+        dibujar_cuerpo(p, pal, 50, 67, 27, 11, giro=-7)
+        dibujar_pata(p, pal, 60, 73, 18, -90)
+        dibujar_cabeza(p, pal, 78, 58)
+
+    elif estado in ("sentarse", "acicalarse", "jugar"):
+        vaiven = (0, 2, 4, 2, 0, 0)[f % 6] if estado == "sentarse" else 1
+        dibujar_cola(p, pal, (30, 70), (10, 75), (4, 67 - vaiven),
+                     (10, 54 - vaiven))
+        dibujar_bola(p, pal, 39, 64, 20, 14, 20, 0.06)       # cadera gordita
+        dibujar_cuerpo(p, pal, 48, 52, 18, 21, giro=6, rayas=2, mancha=(-0.42, 0.14))
+        dibujar_pechera(p, pal, 56, 50, 9, 14)
+        dibujar_pata(p, pal, 62, 63, 14, 0, pal.lejos)
+        if estado == "sentarse":
+            dibujar_pata(p, pal, 53, 63, 14, 0)
+            dibujar_cabeza(p, pal, 55, 27,
+                           ojos="cerrados" if f % 6 == 5 else "abiertos")
+        elif estado == "jugar":      # zarpazos al aire
+            dibujar_cabeza(p, pal, 56, 28, giro=-4)
+            dibujar_pata(p, pal, 57, 55, 15, (-125, -100, -70, -100)[f % 4])
+        else:
+            arriba = f % 2 == 0
+            dibujar_cabeza(p, pal, 58, 30, ojos="cerrados", giro=14,
+                           lengua=arriba)
+            dibujar_pata(p, pal, 57, 56, 14, -165 if arriba else -178)
+
+    elif estado == "tumbarse":
+        vaiven = (0, 2, 4, 2, 0, 0)[f % 6]
+        dibujar_cola(p, pal, (20, 68), (7, 73), (5, 69),
+                     (8 + vaiven * 0.5, 59 - vaiven))
+        dibujar_bola(p, pal, 28, 65, 15, 13, 16, 0.07)
+        dibujar_cuerpo(p, pal, 48, 66, 30, 12.5)
+        for dy, col in ((-3, pal.lejos), (1.5, None)):
+            dibujar_pata(p, pal, 62, 72 + dy, 17, -90, col)
+        dibujar_cabeza(p, pal, 76, 52,
+                       ojos="cerrados" if f % 6 == 5 else "abiertos")
+
+    elif estado == "dormir":
+        resp = math.sin(f * math.pi / 2) * 0.9
+        dibujar_cuerpo(p, pal, 47, 64 - resp / 2, 29, 14.5 + resp, rayas=3)
+        dibujar_cola(p, pal, (24, 66), (22, 73), (56, 72), (82, 68))
+        dibujar_cabeza(p, pal, 70, 60, ojos="cerrados", giro=18)
+
+    else:  # "saltar" (f=0 subiendo, 1 bajando, 2 subiendo feliz, 3 colgando)
+        sube = f in (0, 2)
+        giro = -12 if sube else 8
+        if f == 3:
+            giro = 0
+        dibujar_pata(p, pal, 35, 56, 16, 35, pal.lejos)
+        dibujar_pata(p, pal, 63, 53, 16, -40, pal.lejos)
+        dibujar_cola(p, pal, (23, 47), (12, 44), (5, 38), (2, 27))
+        dibujar_cuerpo(p, pal, 47, 48, 28, 16, giro=giro)
+        dibujar_pata(p, pal, 30, 57, 16, 45)
+        dibujar_pata(p, pal, 59, 55, 16, -50 if f != 3 else -10)
+        dibujar_cabeza(p, pal, 77, 33 if sube else 39,
+                       ojos="felices" if f in (2, 3) else "abiertos")
+
+
+def dibujar_zzz(p, f, direccion):
+    """Las zetas se dibujan sin espejo para que no salgan al revés."""
+    p.setPen(_pluma(QColor(40, 40, 60, 220), 1.0))
+    for i in range(3):
+        fuente = QFont("Sans Serif")
+        fuente.setBold(True)
+        fuente.setPixelSize(7 + i * 2)
+        p.setFont(fuente)
+        sube = ((f + i) % 4) * 1.5
+        x = 79 + i * 6 if direccion > 0 else 100 - 86 - i * 6
+        p.drawText(QPointF(x, 42 - i * 9 - sube), "z")
+
+
+# Zona clicable de cada estado (unidades, mirando a la derecha)
+ZONAS = {
+    "caminar": (-6, 0, 102, 80), "saltar": (-8, 4, 106, 76),
+    "sentarse": (2, 6, 74, 74), "acicalarse": (2, 6, 74, 74),
+    "tumbarse": (0, 34, 96, 46), "dormir": (12, 8, 88, 72),
+    "jugar": (2, 6, 92, 74), "acecho": (-4, 30, 104, 50),
+    "frente": (14, -12, 80, 96),
+    "rascar": (14, -40, 80, 124),
+}
+
+
+# ---------------------------------------------------------------------------
+# Lectura de ventanas con wmctrl / xprop / xwininfo / xdotool
+# ---------------------------------------------------------------------------
+def _ejecutar(cmd, timeout=0.4):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=timeout).stdout
+    except Exception:
+        return ""
+
+
+class LectorVentanas:
+    """
+    Devuelve segmentos visibles de las barras de título: (x1, x2, y, id, x_ventana)
+    en píxeles reales de X11.
+
+    wmctrl -lG da la geometría del área cliente con un desplazamiento extra en
+    muchos gestores (Muffin/Cinnamon, Mutter...). Lo corregimos una sola vez por
+    ventana (y tamaño) con xwininfo + _NET_FRAME_EXTENTS, y lo guardamos en caché.
+    """
+
+    def __init__(self):
+        self.hay_wmctrl = shutil.which("wmctrl") is not None
+        self.hay_xdotool = shutil.which("xdotool") is not None
+        self.hay_xprop = shutil.which("xprop") is not None
+        self.hay_xwininfo = shutil.which("xwininfo") is not None
+        self.cache = {}       # (id, w, h) -> (dx, dy, izq, der, arr, aba)
+        self.ignorar = set()  # ids de nuestras propias ventanas
+
+    def _correccion(self, wid, x, y, w, h):
+        clave = (wid, w, h)
+        if clave in self.cache:
+            return self.cache[clave]
+        dx = dy = 0
+        izq = der = arr = aba = 0
+        if self.hay_xwininfo:
+            info = _ejecutar(["xwininfo", "-id", str(wid)])
+            mx = re.search(r"Absolute upper-left X:\s+(-?\d+)", info)
+            my = re.search(r"Absolute upper-left Y:\s+(-?\d+)", info)
+            if mx and my:
+                dx, dy = x - int(mx.group(1)), y - int(my.group(1))
+        if self.hay_xprop:
+            props = _ejecutar(["xprop", "-id", str(wid), "_NET_FRAME_EXTENTS",
+                               "_GTK_FRAME_EXTENTS"])
+            for linea in props.splitlines():
+                nums = [int(n) for n in re.findall(r"-?\d+", linea.split("=")[-1])]
+                if "=" not in linea or len(nums) != 4:
+                    continue
+                if linea.startswith("_NET_FRAME_EXTENTS"):
+                    izq, der, arr, aba = nums
+                elif linea.startswith("_GTK_FRAME_EXTENTS"):
+                    # Ventanas con decoración del cliente: la sombra es invisible
+                    izq, der, arr, aba = (-nums[0], -nums[1], -nums[2], -nums[3])
+        res = (dx, dy, izq, der, arr, aba)
+        if len(self.cache) > 300:
+            self.cache.clear()
+        self.cache[clave] = res
+        return res
+
+    def leer(self, ancho_raiz, alto_raiz):
+        if not self.hay_wmctrl:
+            return []
+        salida = _ejecutar(["wmctrl", "-lG"])
+        if not salida:
+            return []
+        escritorio, orden = None, []
+        if self.hay_xprop:
+            raiz = _ejecutar(["xprop", "-root", "_NET_CURRENT_DESKTOP",
+                              "_NET_CLIENT_LIST_STACKING"])
+            for linea in raiz.splitlines():
+                if linea.startswith("_NET_CURRENT_DESKTOP"):
+                    m = re.search(r"=\s*(\d+)", linea)
+                    escritorio = int(m.group(1)) if m else None
+                elif linea.startswith("_NET_CLIENT_LIST_STACKING"):
+                    orden = [int(h, 16) for h in re.findall(r"0x[0-9a-fA-F]+", linea)]
+        visibles = None
+        if self.hay_xdotool:
+            txt = _ejecutar(["xdotool", "search", "--onlyvisible", "--name", ""])
+            if txt.strip():
+                visibles = {int(n) for n in txt.split() if n.isdigit()}
+
+        ventanas = {}
+        for linea in salida.splitlines():
+            partes = linea.split(None, 7)
+            if len(partes) < 7:
+                continue
+            try:
+                wid = int(partes[0], 16)
+                desk = int(partes[1])
+                x, y, w, h = (int(v) for v in partes[2:6])
+            except ValueError:
+                continue
+            titulo = partes[7] if len(partes) > 7 else ""
+            if wid in self.ignorar or w < 50 or h < 30:
+                continue
+            if escritorio is not None and desk not in (escritorio, -1):
+                continue
+            if visibles is not None and wid not in visibles:
+                continue           # minimizada u oculta
+            if titulo in ("Escritorio", "Desktop", "nemo-desktop"):
+                continue
+            dx, dy, izq, der, arr, aba = self._correccion(wid, x, y, w, h)
+            ax, ay = x - dx, y - dy            # esquina real del área cliente
+            L, T = ax - izq, ay - arr
+            R, B = ax + w + der, ay + h + aba
+            if L <= 0 and T <= 0 and R >= ancho_raiz and B >= alto_raiz:
+                continue           # fondo de escritorio o pantalla completa
+            ventanas[wid] = (L, T, R, B)
+
+        # Orden de apilado (de abajo a arriba) para saber qué tapa a qué
+        ids = [i for i in orden if i in ventanas]
+        ids += [i for i in ventanas if i not in ids]
+        segmentos = []
+        for n, wid in enumerate(ids):
+            L, T, R, B = ventanas[wid]
+            tramos = [(L, R)]
+            for otro in ids[n + 1:]:
+                oL, oT, oR, oB = ventanas[otro]
+                if oT <= T <= oB:
+                    nuevos = []
+                    for a, b in tramos:
+                        if oR <= a or oL >= b:
+                            nuevos.append((a, b))
+                        else:
+                            if oL > a:
+                                nuevos.append((a, oL))
+                            if oR < b:
+                                nuevos.append((oR, b))
+                    tramos = nuevos
+            for a, b in tramos:
+                segmentos.append((a, b, T, wid, L))
+        return segmentos
+
+
+# ---------------------------------------------------------------------------
+# Sonido: maullido sintetizado una vez y reproducido con paplay/aplay
+# ---------------------------------------------------------------------------
+def preparar_sonido(cfg):
+    if not cfg.get("sonido"):
+        return None
+    reproductor = next((shutil.which(r) for r in ("paplay", "pw-play", "aplay")
+                        if shutil.which(r)), None)
+    if not reproductor:
+        return None
+    archivo = os.path.expanduser(cfg.get("archivo_sonido") or "")
+    if not archivo:
+        carpeta = os.path.join(os.path.expanduser("~/.cache"), "gato-escritorio")
+        tono = float(cfg.get("tono_maullido", 1.0))
+        archivo = os.path.join(carpeta, f"miau_{tono:.2f}.wav")
+        if not os.path.exists(archivo):
+            os.makedirs(carpeta, exist_ok=True)
+            tasa, dur = 22050, 0.5 / tono ** 0.5
+            n = int(tasa * dur)
+            datos, fase = bytearray(), 0.0
+            for i in range(n):
+                t = i / n
+                frec = (520 + 420 * math.sin(math.pi * min(1, t * 1.25)) ** 0.8) * tono
+                frec *= 1 + 0.015 * math.sin(2 * math.pi * 6 * i / tasa)
+                fase += 2 * math.pi * frec / tasa
+                env = min(1, t / 0.06) * (1 - t) ** 1.3
+                muestra = sum(math.sin(k * fase) / k ** 1.1 for k in range(1, 6))
+                datos += struct.pack("<h", int(9000 * env * muestra))
+            with wave.open(archivo, "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(tasa)
+                w.writeframes(bytes(datos))
+    if not os.path.exists(archivo):
+        return None
+    args = (["-q", archivo] if os.path.basename(reproductor) == "aplay"
+            else [archivo])
+    return reproductor, args
+
+
+# ---------------------------------------------------------------------------
+# Ventanas Qt
+# ---------------------------------------------------------------------------
+FLAGS_BASE = Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
+
+
+def fijar_siempre_encima(widget):
+    """Refuerza 'encima, en todos los escritorios, sin barra de tareas'."""
+    if shutil.which("wmctrl"):
+        QProcess.startDetached("wmctrl", ["-i", "-r", hex(int(widget.winId())),
+                                          "-b", "add,above,sticky"])
+        QProcess.startDetached("wmctrl", ["-i", "-r", hex(int(widget.winId())),
+                                          "-b", "add,skip_taskbar,skip_pager"])
+
+
+class TextoSuperpuesto(QWidget):
+    def __init__(self, cfg):
+        super().__init__(None, FLAGS_BASE | Qt.WindowTransparentForInput
+                         | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setWindowTitle("gato-escritorio-texto")
+        self.cfg = cfg
+        self.fuente = QFont("Sans Serif")
+        self.fuente.setBold(True)
+        self.fuente.setPixelSize(int(cfg.get("tamano_texto", 30)))
+        self.recolocar()
+
+    def recolocar(self):
+        zona = QApplication.primaryScreen().availableGeometry()
+        fm = QFontMetrics(self.fuente)
+        maximo = int(zona.width() * 0.8)
+        lineas, actual = [], ""
+        for palabra in str(self.cfg.get("texto", "")).split():
+            prueba = (actual + " " + palabra).strip()
+            if fm.horizontalAdvance(prueba) > maximo and actual:
+                lineas.append(actual)
+                actual = palabra
+            else:
+                actual = prueba
+        if actual:
+            lineas.append(actual)
+        self.lineas = lineas
+        ancho = max([fm.horizontalAdvance(l) for l in lineas] + [10]) + 24
+        alto = fm.height() * max(1, len(lineas)) + 16
+        pos = self.cfg.get("posicion_texto", "arriba")
+        if pos == "abajo":
+            y = zona.bottom() - alto - int(zona.height() * 0.18)
+        elif pos == "centro":
+            y = zona.center().y() - alto // 2
+        else:
+            y = zona.top() + int(zona.height() * 0.06)
+        self.setGeometry(zona.center().x() - ancho // 2, y, ancho, alto)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        fm = QFontMetrics(self.fuente)
+        camino = QPainterPath()
+        for i, linea in enumerate(self.lineas):
+            x = (self.width() - fm.horizontalAdvance(linea)) / 2
+            y = 8 + fm.ascent() + i * fm.height()
+            camino.addText(QPointF(x, y), self.fuente, linea)
+        p.setPen(_pluma(QColor(0, 0, 0, 210), max(3.0, self.fuente.pixelSize() / 7)))
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(camino)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(self.cfg.get("color_texto", "#FFFFFF")))
+        p.drawPath(camino)
+
+
+def _signo(v):
+    return 1 if v >= 0 else -1
+
+
+class Gato(QWidget):
+    ESTADOS = ["caminar", "sentarse", "tumbarse", "dormir", "acicalarse"]
+    # La gata es tranquila: duerme mucho y a ratos largos
+    PESOS = [22, 18, 18, 32, 10]
+    SIESTA = (25, 60)                  # segundos
+    DESCANSO_ARBOL = (30, 60)
+    GUSTO_ARBOL = [30, 12, 58]         # zarpazos, salto, mirar
+    DESCANSO_RASCAR = (15, 35)
+    RITMO_RASCAR = 3                   # fotogramas por imagen: más = más lento
+    GANAS_SUBIR, GANAS_BAJAR = 0.45, 0.5   # cada vez que sale a pasear
+    PROB_SUBIR = 0.010                 # saltar a una ventana, por fotograma
+
+    def __init__(self, cfg, texto=None, lector=None, titulo="gato-escritorio"):
+        super().__init__(None, FLAGS_BASE | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setWindowTitle(titulo)
+        self.cfg, self.texto = cfg, texto
+        self.pal = Paleta(cfg)
+
+        pantalla = QApplication.primaryScreen()
+        self.dpr = pantalla.devicePixelRatio()
+        esc = float(cfg.get("escala") or 0)
+        if esc <= 0:
+            esc = max(1.0, pantalla.geometry().height() / 900.0)
+        self.esc_base = esc
+        self.s = esc * float(cfg.get("tamano", 1.0))
+        self.w_px = int(ANCHO_U * self.s)
+        self.h_px = int(ALTO_U * self.s)
+        self.resize(self.w_px, self.h_px)
+
+        self.cadencia = float(cfg.get("cadencia", 1.0))
+        self.vel = float(cfg.get("velocidad", 1.2)) * self.cadencia * self.s
+        self.g = 1.6 * esc
+        self.cache = {}
+        self.sonido = preparar_sonido(cfg)
+        self.lector = lector or LectorVentanas()
+        self.seguidores = []          # gatitos que dependen de este gato
+
+        # Estado físico
+        zona = pantalla.availableGeometry()
+        self.x = random.uniform(zona.left() + 150, zona.right() - 150)
+        self.y = float(zona.bottom() + 1)
+        self.vx = self.vy = 0.0
+        self.en_aire = False
+        self.plataforma = None    # (x1, x2, y, clave, x_ventana)
+        self.plataformas = []
+        self.atravesar = None     # plataforma que ignora al dejarse caer
+        self.dir = random.choice((-1, 1))
+        self.feliz = False
+        self.arrastrando = False
+        self.pulsado = None
+
+        # Comportamiento
+        self.estado = "caminar"
+        self.proximo_cambio = 0.0
+        self.persiguiendo = False
+        self.fin_persecucion = 0.0
+        self.arbol = None
+        self.juego_arbol = None       # "ir", "zarpazos", "salto" o "mirar"
+        self.fin_arbol = 0.0
+        self.descanso_arbol = 0.0     # hasta cuándo no le apetece el árbol
+        self.golpe_dado = False
+        self.meta = None              # ventana a la que quiere subir, o "bajar"
+        self.rascando = None          # "ir" o "rascar" (el otro está arriba)
+        self.fin_rascar = 0.0
+        self.descanso_rascar = 0.0
+        self.tick = 0
+        self.fase_paso = 0
+        self._clave_dibujo = None
+        self._zona_actual = None
+        self._pos_actual = None
+
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.paso)
+        self.timer_ventanas = QTimer(self)
+        self.timer_ventanas.timeout.connect(self.refrescar_ventanas)
+
+    # -- arranque ----------------------------------------------------------
+    def arrancar(self):
+        self.show()
+        self.lector.ignorar.add(int(self.winId()))
+        if self.texto is not None:
+            self.lector.ignorar.add(int(self.texto.winId()))
+        QTimer.singleShot(400, lambda: fijar_siempre_encima(self))
+        self.refrescar_ventanas()
+        self.plataforma = self.buscar_suelo(self.x)
+        self.cambiar_estado()
+        self.timer.start(int(self.cfg.get("intervalo_ms", 60)))
+        self.timer_ventanas.start(int(self.cfg.get("refresco_ventanas_ms", 500)))
+
+    # -- plataformas ---------------------------------------------------------
+    def suelos(self):
+        res = []
+        for i, sc in enumerate(QApplication.screens()):
+            g, a = sc.geometry(), sc.availableGeometry()
+            res.append((g.left(), g.right(), a.bottom() + 1, f"suelo{i}", g.left()))
+        return res
+
+    def buscar_suelo(self, x):
+        suelos = self.suelos()
+        for s in suelos:
+            if s[0] <= x <= s[1]:
+                return s
+        return suelos[0]
+
+    def refrescar_ventanas(self):
+        """Lee las ventanas una sola vez y las reparte a todos los gatos."""
+        virt = QApplication.primaryScreen().virtualGeometry()
+        d = self.dpr
+        ajuste = float(self.cfg.get("ajuste_barra_titulo_px", 1))
+        tope = virt.top() + self.h_px * 0.8
+        plats = []
+        for a, b, y, wid, wx in self.lector.leer(virt.width() * d, virt.height() * d):
+            a, b, y, wx = a / d, b / d, y / d + ajuste, wx / d
+            if b - a >= 60 * self.esc_base and y > tope:
+                plats.append((a, b, y, wid, wx))
+        plats += self.suelos()
+        for gato in [self] + self.seguidores:
+            gato.aplicar_plataformas(plats)
+
+    def aplicar_plataformas(self, plats):
+        self.plataformas = plats
+        if self.en_aire or self.arrastrando or self.plataforma is None:
+            return
+        clave = self.plataforma[3]
+        mismas = [p for p in self.plataformas if p[3] == clave]
+        if not mismas:
+            self.caer()                         # su ventana desapareció
+            return
+        dx = mismas[0][4] - self.plataforma[4]  # la ventana se movió: lo lleva
+        x = self.x + dx
+        for p in mismas:
+            if p[0] <= x <= p[1]:
+                self.x, self.y, self.plataforma = x, p[2], p
+                return
+        self.x = x
+        self.caer()                             # algo tapó su sitio
+
+    def en_suelo(self):
+        return self.plataforma is not None and str(self.plataforma[3]).startswith("suelo")
+
+    def misma_plataforma(self, otro):
+        return (self.plataforma is not None and otro.plataforma is not None
+                and self.plataforma[3] == otro.plataforma[3])
+
+    def caer(self, vx=0.0, atravesar=False):
+        if atravesar and self.plataforma is not None:
+            self.atravesar = self.plataforma[3]
+        self.en_aire = True
+        self.vy = 0.0
+        self.vx = vx
+        self.plataforma = None
+
+    def saltar_a(self, x_dest, y_dest, extra):
+        """Salto parabólico que cae en (x_dest, y_dest), subiendo 'extra' de más."""
+        altura = max(0.0, self.y - y_dest) + extra
+        # g/2 compensa el avance a saltos: sin eso, los saltos altos se quedan cortos
+        self.vy = -(self.g / 2 + math.sqrt(self.g ** 2 / 4 + 2 * self.g * altura))
+        t = -self.vy / self.g + math.sqrt(2 * extra / self.g)
+        self.vx = max(-14 * self.s, min(14 * self.s, (x_dest - self.x) / max(t, 1)))
+        if abs(self.vx) > 0.3:
+            self.dir = _signo(self.vx)
+        self.en_aire = True
+        self.plataforma = None
+
+    def saltito(self, feliz=True):
+        if self.en_aire:
+            return
+        self.feliz = feliz
+        self.saltar_a(self.x, self.y, 26 * self.esc_base)
+
+    def agarrado(self):
+        return self.arrastrando or self.pulsado is not None
+
+    # -- comportamiento --------------------------------------------------------
+    def cambiar_estado(self, estado=None):
+        if estado is None and self.seguidores and random.random() < 0.05:
+            bebe = self.seguidores[0]
+            if (self.misma_plataforma(bebe) and not bebe.en_aire
+                    and abs(bebe.x - self.x) < 600 * self.s):
+                self.persiguiendo = True           # ¡a perseguir al gatito!
+                self.fin_persecucion = time.monotonic() + random.uniform(3, 5)
+                self.estado = "caminar"
+                return
+        self.meta = None
+        paseo = estado is None
+        self.estado = estado or random.choices(self.ESTADOS, self.PESOS)[0]
+        if self.estado == "caminar" and random.random() < 0.4:
+            self.dir = -self.dir
+        lo = float(self.cfg.get("cambio_estado_min_s", 4))
+        hi = float(self.cfg.get("cambio_estado_max_s", 10))
+        if self.estado == "dormir":
+            lo, hi = self.SIESTA
+        self.proximo_cambio = time.monotonic() + random.uniform(lo, hi)
+        if paseo and self.estado == "caminar" and self.plataforma is not None:
+            self.planear_ventana()
+
+    def planear_ventana(self):
+        """Al salir a pasear puede decidir subir a una ventana, o bajar de ella."""
+        if not self.cfg.get("subir_a_ventanas", True):
+            return
+        if not self.en_suelo():
+            if random.random() < self.GANAS_BAJAR:
+                self.meta = "bajar"
+            return
+        if random.random() >= self.GANAS_SUBIR:
+            return
+        ms = float(self.cfg.get("intervalo_ms", 60)) / 1000
+        opciones = []
+        for p in self.plataformas:
+            if str(p[3]).startswith("suelo") or not self.alcanzable(p):
+                continue
+            tarda = abs(self.x_bajo(p) - self.x) / self.vel * ms
+            if tarda < 25:
+                opciones.append((p[3], tarda))
+        if opciones:
+            self.meta, tarda = random.choice(opciones)
+            self.proximo_cambio = max(self.proximo_cambio, time.monotonic() + tarda + 2)
+
+    def alcanzable(self, p):
+        """¿Está por encima de mí y no demasiado alta respecto al suelo?"""
+        pantalla = QApplication.primaryScreen().geometry().height()
+        tope = float(self.cfg.get("altura_max_salto", 0.40)) * pantalla
+        return (p[2] < self.y - 15 * self.s
+                and self.buscar_suelo(self.x)[2] - p[2] <= tope)
+
+    def x_bajo(self, p):
+        """Punto más cercano desde el que se puede saltar a la plataforma p."""
+        m = min(30 * self.s, (p[1] - p[0]) * 0.3)
+        return min(max(self.x, p[0] + m), p[1] - m)
+
+    def seguir_meta(self):
+        if self.meta == "bajar":
+            self.meta = None
+            if not self.en_suelo():
+                self.caer(self.dir * self.vel, atravesar=True)
+            return
+        tramos = [p for p in self.plataformas if p[3] == self.meta and self.alcanzable(p)]
+        if not tramos:                              # la ventana ya no está
+            self.meta = None
+            return
+        p = min(tramos, key=lambda q: abs(self.x_bajo(q) - self.x))
+        dx = self.x_bajo(p) - self.x
+        if abs(dx) <= self.vel * 1.5:
+            self.meta = None
+            self.saltar_a(self.x + dx, p[2], 18 * self.esc_base)
+            return
+        self.dir = _signo(dx)
+        if self.andar():
+            self.meta = None
+
+    def intentar_subir(self):
+        """De vez en cuando salta a una barra de título que tenga encima."""
+        candidatas = [p for p in self.plataformas
+                      if self.alcanzable(p)
+                      and p[0] + 20 * self.s < self.x < p[1] - 20 * self.s]
+        if not candidatas:
+            return False
+        destino = random.choice(candidatas)
+        self.saltar_a(self.x + self.dir * self.vel * 6, destino[2], 18 * self.esc_base)
+        return True
+
+    def andar(self, corriendo=False):
+        """Avanza en self.dir. Devuelve True si llegó al borde de su plataforma."""
+        paso = 2 if corriendo else 1           # al correr, el ciclo va al doble
+        self.estado = "caminar"
+        self.fase_paso += paso * self.cadencia
+        self.x += self.dir * self.vel * paso
+        x1, x2 = self.plataforma[0], self.plataforma[1]
+        margen = min(30 * self.s, (x2 - x1) * 0.3)
+        if self.x < x1 + margen or self.x > x2 - margen:
+            self.x = min(max(self.x, x1 + margen), x2 - margen)
+            return True
+        return False
+
+    def paso(self):
+        self.tick += 1
+        if self.agarrado():
+            pass
+        elif self.en_aire:
+            self.mover_en_aire()
+        elif self.plataforma:
+            self.pensar()
+        self.actualizar_dibujo()
+        for bebe in self.seguidores:          # un solo temporizador para todos
+            bebe.paso()
+
+    def pensar(self):
+        if self.persiguiendo:
+            self.juego_arbol = self.rascando = None
+            self.perseguir()
+            return
+        if self.rascar_pantalla() or self.jugar_con_arbol():
+            return
+        self.pensar_libre()
+
+    def pensar_libre(self):
+        if time.monotonic() >= self.proximo_cambio:
+            self.cambiar_estado()
+            if self.persiguiendo:
+                return
+        if self.estado == "caminar":
+            if self.meta is not None:
+                self.seguir_meta()
+            elif self.andar():
+                if not self.en_suelo() and random.random() < 0.3:
+                    self.caer(self.dir * self.vel)       # se tira al vacío
+                else:
+                    self.dir = -self.dir
+            elif (self.cfg.get("subir_a_ventanas", True)
+                  and random.random() < self.PROB_SUBIR):
+                self.intentar_subir()
+
+    # -- arañar la pantalla cuando el otro gato está arriba ------------------------
+    def companero(self):
+        return self.seguidores[0] if self.seguidores else None
+
+    def otro_arriba(self, alcance):
+        """¿Está el otro gato subido a una ventana y yo debajo de ella?"""
+        o = self.companero()
+        if (o is None or o.plataforma is None or o.en_aire or o.agarrado()
+                or o.en_suelo() or not o.isVisible() or not self.isVisible()):
+            return False
+        p = o.plataforma
+        return (o.y < self.y - 60 * self.esc_base and p[0] <= self.x <= p[1]
+                and abs(o.x - self.x) < alcance * self.esc_base)
+
+    def rascar_pantalla(self):
+        """Devuelve True mientras va hacia el otro gato o araña la pantalla."""
+        ahora = time.monotonic()
+        if not self.otro_arriba(450 if self.rascando is None else 650):
+            if self.rascando is not None:
+                self.terminar_rascar()
+            return False
+        if self.rascando is None:
+            if ahora < self.descanso_rascar or self.estado == "dormir":
+                return False
+            self.juego_arbol = None
+            self.rascando = "ir"
+            self.fin_rascar = ahora + 12
+        if ahora >= self.fin_rascar:
+            self.terminar_rascar()
+            return False
+        if self.rascando == "ir":                # se coloca justo debajo
+            dx = self.companero().x - self.x
+            if abs(dx) > 45 * self.esc_base:
+                self.dir = _signo(dx)
+                if not self.andar():
+                    return True
+            self.rascando = "rascar"
+            self.fin_rascar = ahora + random.uniform(4, 8)
+        self.estado = "rascar"
+        return True
+
+    def terminar_rascar(self):
+        self.rascando = None
+        self.descanso_rascar = time.monotonic() + random.uniform(*self.DESCANSO_RASCAR)
+        self.cambiar_estado("sentarse")
+
+    # -- árbol de Navidad ------------------------------------------------------
+    def cerca_del_arbol(self, factor=1.0):
+        a = self.arbol
+        return (a is not None and a.disponible() and self.isVisible()
+                and self.en_suelo()
+                and abs(self.y - a.y) < 2
+                and abs(a.x - self.x) < (MEDIO_U * a.s + 65 * self.esc_base) * factor)
+
+    def jugar_con_arbol(self):
+        """Si pasa junto al árbol, juega con él. Nunca va a buscarlo de lejos.
+        Devuelve True mientras el árbol lo tiene entretenido."""
+        ahora = time.monotonic()
+        if not self.cerca_del_arbol(1.0 if self.juego_arbol is None else 1.5):
+            if self.juego_arbol is not None:
+                self.terminar_arbol()
+            return False
+        a = self.arbol
+        if self.juego_arbol is None:
+            if ahora < self.descanso_arbol or self.estado == "dormir":
+                return False
+            self.juego_arbol = "ir"
+            self.fin_arbol = ahora + 7
+        if ahora >= self.fin_arbol:
+            self.terminar_arbol()
+            return False
+
+        if self.juego_arbol == "ir":            # se coloca al lado de las ramas
+            dist = MEDIO_U * a.s * 0.72 + 20 * self.s
+            lado = 1 if self.x >= a.x else -1
+            x1, x2 = self.plataforma[0] + 32 * self.s, self.plataforma[1] - 32 * self.s
+            if not x1 <= a.x + lado * dist <= x2:
+                lado = -lado
+            dx = a.x + lado * dist - self.x
+            if abs(dx) > self.vel * 1.5:
+                self.dir = _signo(dx)
+                self.andar()
+                return True
+            self.dir = -lado
+            self.juego_arbol = random.choices(["zarpazos", "salto", "mirar"],
+                                              self.GUSTO_ARBOL)[0]
+            self.golpe_dado = False
+            self.fin_arbol = ahora + random.uniform(3.5, 7)
+            if self.juego_arbol == "salto":
+                self.feliz = True
+                self.saltar_a(self.x + self.dir * 6 * self.s, self.y, 62 * self.esc_base)
+            return True
+
+        self.dir = _signo(a.x - self.x)
+        if self.juego_arbol == "zarpazos":
+            self.estado = "jugar"
+            if self.tick % 12 == 6:              # la pata llega a las ramas
+                a.golpear(self.dir, 38 * self.s, self.s / self.esc_base)
+        else:                                    # mira cómo se mueven las bolas
+            self.estado = "sentarse"
+        return True
+
+    def terminar_arbol(self):
+        self.juego_arbol = None
+        self.descanso_arbol = time.monotonic() + random.uniform(*self.DESCANSO_ARBOL)
+        self.cambiar_estado()
+
+    def ordenar(self, estado):
+        """Orden del menú: deja lo que hace y obedece."""
+        self.juego_arbol = self.rascando = None
+        self.descanso_rascar = time.monotonic() + 20
+        self.descanso_arbol = time.monotonic() + 20
+        self.cambiar_estado(estado)
+
+    def perseguir(self):
+        bebe = self.seguidores[0] if self.seguidores else None
+        if (bebe is None or time.monotonic() > self.fin_persecucion
+                or not self.misma_plataforma(bebe)):
+            self.persiguiendo = False
+            self.cambiar_estado("sentarse")
+            return
+        dx = bebe.x - self.x
+        self.dir = _signo(dx)
+        if abs(dx) < 40 * self.esc_base:           # ¡atrapado!
+            self.persiguiendo = False
+            self.cambiar_estado("jugar")
+            self.proximo_cambio = time.monotonic() + random.uniform(2.5, 4)
+            bebe.atrapado()
+            return
+        if self.andar(corriendo=True):
+            self.persiguiendo = False
+            self.cambiar_estado("sentarse")
+
+    def reaccionar_juego(self, bebe):
+        """El gatito se le ha abalanzado."""
+        if self.en_aire or self.arrastrando or self.persiguiendo:
+            return
+        ahora = time.monotonic()
+        if self.estado == "dormir":
+            if random.random() < 0.10:              # casi siempre sigue durmiendo
+                self.cambiar_estado("sentarse")
+            return
+        r = random.random()
+        if r < 0.08:
+            self.saltito()                          # ¡susto!
+        elif r < 0.45:
+            self.dir = _signo(bebe.x - self.x)      # le devuelve los zarpazos
+            self.cambiar_estado("jugar")
+            self.proximo_cambio = ahora + random.uniform(2.5, 4.5)
+        elif r < 0.55 and self.misma_plataforma(bebe):
+            self.persiguiendo = True
+            self.fin_persecucion = ahora + random.uniform(3, 5)
+
+    def al_aterrizar(self):
+        if self.feliz:
+            self.feliz = False
+            self.cambiar_estado("sentarse")
+
+    def mover_en_aire(self):
+        y0 = self.y
+        self.vy = min(self.vy + self.g, 40 * self.esc_base)
+        self.y += self.vy
+        self.x += self.vx
+        virt = QApplication.primaryScreen().virtualGeometry()
+        self.x = min(max(self.x, virt.left() + 20), virt.right() - 20)
+        if self.vy <= 0:
+            return
+        if self.juego_arbol == "salto" and not self.golpe_dado:
+            self.golpe_dado = True               # en lo más alto, manotazo
+            if self.arbol.disponible():
+                self.arbol.golpear(self.dir, self.arbol.y - self.y + 40 * self.s,
+                                   1.8 * self.s / self.esc_base)
+        debajo = [p for p in self.plataformas
+                  if p[0] <= self.x <= p[1] and y0 - 1 <= p[2] <= self.y
+                  and p[3] != self.atravesar]
+        if not debajo:
+            if self.y > virt.bottom() + 300:
+                debajo = [self.buscar_suelo(self.x)]
+            else:
+                return
+        destino = min(debajo, key=lambda p: p[2])
+        self.y, self.plataforma = destino[2], destino
+        self.en_aire, self.vx, self.vy = False, 0.0, 0.0
+        self.atravesar = None
+        self.al_aterrizar()
+
+    # -- dibujo ---------------------------------------------------------------
+    def frame_actual(self):
+        if self.agarrado():
+            f = (self.tick // 5) % 4
+            return "frente", f + 8 if self.tick % 60 < 3 else f     # parpadea
+        if self.en_aire:
+            if self.feliz:
+                return "saltar", 2
+            return "saltar", 0 if self.vy < 0 else 1
+        t = self.tick
+        if self.estado == "caminar":
+            return "caminar", int(self.fase_paso) % PASO_FRAMES
+        if self.estado == "dormir":
+            return "dormir", (t // 10) % 4
+        if self.estado == "acicalarse":
+            return "acicalarse", (t // 5) % 2
+        if self.estado == "jugar":
+            return "jugar", (t // 3) % 4
+        if self.estado == "rascar":
+            return "rascar", (t // self.RITMO_RASCAR) % 8
+        if self.estado == "acecho":
+            return "acecho", (t // 2) % 4
+        return self.estado, (t // 7) % 6
+
+    def pixmap(self, estado, f, direccion):
+        clave = (estado, f, direccion)
+        pm = self.cache.get(clave)
+        if pm is None:
+            extra = EXTRA_U.get(estado, 0.0)
+            pm = QPixmap(int(self.w_px * self.dpr),
+                         int((self.h_px + int(extra * self.s)) * self.dpr))
+            pm.setDevicePixelRatio(self.dpr)
+            pm.fill(Qt.transparent)
+            p = QPainter(pm)
+            p.setRenderHint(QPainter.Antialiasing)
+            p.save()
+            if direccion < 0:
+                p.translate(self.w_px, 0)
+                p.scale(-1, 1)
+            p.scale(self.s, self.s)
+            p.translate(MARGEN_U, MARGEN_U + extra)
+            dibujar_gato(p, self.pal, estado, f)
+            p.restore()
+            if estado == "dormir":
+                p.scale(self.s, self.s)
+                p.translate(MARGEN_U, MARGEN_U)
+                dibujar_zzz(p, f, direccion)
+            p.end()
+            self.cache[clave] = pm
+        return pm
+
+    def actualizar_dibujo(self):
+        estado, f = self.frame_actual()
+        # de frente no se refleja: parche y manchas siempre en el mismo lado
+        clave = (estado, f, 1 if estado in ("frente", "rascar") else self.dir)
+        extra = EXTRA_U.get(estado, 0.0)
+        if clave != self._clave_dibujo:
+            self._clave_dibujo = clave
+            zx, zy, zw, zh = ZONAS[estado]
+            zx, zy = zx + MARGEN_U, zy + MARGEN_U + extra
+            if clave[2] < 0:
+                zx = ANCHO_U - zx - zw
+            zona = (estado, clave[2])
+            if zona != self._zona_actual:
+                self._zona_actual = zona
+                s = self.s
+                alto = self.h_px + int(extra * s)
+                if alto != self.height():
+                    self._pos_actual = None
+                    self.setGeometry(int(round(self.x - self.w_px / 2)),
+                                     int(round(self.y - PIES_U * s)) - int(extra * s),
+                                     self.w_px, alto)
+                self.setMask(QRegion(QRect(int(zx * s), int(zy * s),
+                                           int(zw * s), int(zh * s))))
+            self.update()
+        pos = (int(round(self.x - self.w_px / 2)),
+               int(round(self.y - PIES_U * self.s)) - int(extra * self.s))
+        if pos != self._pos_actual:
+            self._pos_actual = pos
+            self.move(*pos)
+
+    def paintEvent(self, _):
+        if self._clave_dibujo:
+            p = QPainter(self)
+            p.drawPixmap(0, 0, self.pixmap(*self._clave_dibujo))
+
+    # -- ratón ------------------------------------------------------------------
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.LeftButton:
+            self.pulsado = ev.globalPos()
+            self.actualizar_dibujo()             # se gira a mirarte al instante
+        elif ev.button() == Qt.RightButton:
+            self.menu(ev.globalPos())
+
+    def mouseMoveEvent(self, ev):
+        if self.pulsado is None or not (ev.buttons() & Qt.LeftButton):
+            return
+        if not self.arrastrando and (ev.globalPos() - self.pulsado).manhattanLength() > 8:
+            self.arrastrando = True
+            self.en_aire = False
+            self.plataforma = None
+            self.persiguiendo = False
+            self.juego_arbol = self.rascando = None
+            self.descanso_rascar = 0.0
+            if self.companero() is not None:     # te lo llevas: el otro reacciona
+                self.companero().descanso_rascar = 0.0
+        if self.arrastrando:
+            self.x = ev.globalPos().x()
+            self.y = ev.globalPos().y() + 45 * self.s
+            self.actualizar_dibujo()
+
+    def mouseReleaseEvent(self, ev):
+        if ev.button() != Qt.LeftButton:
+            return
+        if self.arrastrando:
+            self.arrastrando = False
+            self.caer()
+        elif self.pulsado is not None:
+            self.saltar_contento()
+        self.pulsado = None
+
+    def saltar_contento(self):
+        if self.en_aire:
+            return
+        self.feliz = True
+        self.saltar_a(self.x, self.y, 65 * self.s)
+        if self.sonido:
+            QProcess.startDetached(self.sonido[0], self.sonido[1])
+
+    def menu(self, pos):
+        m = QMenu()
+        m.addAction("Caminar", lambda: self.ordenar("caminar"))
+        m.addAction("Sentarse", lambda: self.ordenar("sentarse"))
+        m.addAction("Dormir", lambda: self.ordenar("dormir"))
+        if self.texto is not None:
+            m.addAction("Mostrar/ocultar texto",
+                        lambda: self.texto.setVisible(not self.texto.isVisible()))
+        if self.arbol is not None:
+            m.addAction("Mostrar/ocultar árbol",
+                        lambda: alternar_arbol(self.arbol))
+        m.addSeparator()
+        m.addAction("Salir", QApplication.quit)
+        m.exec_(pos)
+
+
+class Gatito(Gato):
+    """Gatito bebé que juega con su mamá: la sigue, la acecha, se le abalanza,
+    le da zarpazos, corretea y duerme acurrucado a su lado."""
+    ESTADOS = ["caminar", "sentarse", "tumbarse", "acicalarse", "jugar"]
+    # Inquieto: cambia de idea enseguida y casi no para
+    PESOS = [34, 8, 5, 7, 46]
+    SIESTA = (8, 15)
+    DESCANSO_ARBOL = (6, 14)
+    GUSTO_ARBOL = [50, 42, 8]
+    DESCANSO_RASCAR = (5, 12)
+    RITMO_RASCAR = 2
+    GANAS_SUBIR, GANAS_BAJAR = 0.35, 0.4
+    PROB_SUBIR = 0.020
+
+    def __init__(self, cfg, mama):
+        super().__init__(cfg, lector=mama.lector, titulo="gato-escritorio-gatito")
+        self.mama = mama
+        self.modo = "libre"
+        self.plan = None
+        self.fin_modo = 0.0
+
+    def arrancar(self):
+        self.show()
+        self.lector.ignorar.add(int(self.winId()))
+        QTimer.singleShot(400, lambda: fijar_siempre_encima(self))
+        m = self.mama
+        self.plataformas = m.plataformas
+        self.plataforma = m.plataforma or self.buscar_suelo(m.x)
+        x1, x2 = self.plataforma[0] + 40, self.plataforma[1] - 40
+        self.x = min(max(m.x + random.choice((-1, 1)) * 140 * self.esc_base, x1), x2)
+        self.y = self.plataforma[2]
+        self.decidir()
+
+    def companero(self):
+        return self.mama
+
+    def terminar_rascar(self):
+        super().terminar_rascar()
+        self.decidir()
+
+    def terminar_arbol(self):
+        super().terminar_arbol()
+        self.decidir()
+
+    def ordenar(self, estado):
+        super().ordenar(estado)
+        self.modo, self.fin_modo = "quieto", self.proximo_cambio
+        if estado == "caminar":
+            self.modo = "libre"
+
+    # -- decisiones -----------------------------------------------------------
+    def decidir(self):
+        m, ahora = self.mama, time.monotonic()
+        if m.estado == "dormir" and not m.en_aire and random.random() < 0.10:
+            self.plan = "dormir_junto"
+        else:
+            self.plan = random.choices(
+                ["abalanzarse", "jugar", "corretear", "libre"], [34, 14, 34, 18])[0]
+        if self.plan == "corretear":
+            self.modo = "corretear"
+            self.dir = random.choice((-1, 1))
+            self.fin_modo = ahora + random.uniform(2, 4)
+        elif self.plan == "libre":
+            self.modo = "libre"
+            self.cambiar_estado()
+            self.fin_modo = ahora + random.uniform(3, 6)
+            if self.meta is not None:            # que le dé tiempo a llegar
+                self.fin_modo = max(self.fin_modo, self.proximo_cambio)
+        else:
+            self.modo = "acercarse"
+            self.fin_modo = ahora + 14
+
+    def atrapado(self):
+        """Mamá lo alcanzó: se tumba panza arriba a jugar."""
+        self.modo = "quieto"
+        self.estado = "tumbarse"
+        self.dir = _signo(self.mama.x - self.x)
+        self.fin_modo = time.monotonic() + random.uniform(2.5, 4)
+
+    def al_aterrizar(self):
+        if self.modo == "saltando":            # cayó junto a mamá tras abalanzarse
+            self.feliz = False
+            self.mama.reaccionar_juego(self)
+            self.modo = "quieto"
+            self.estado = "jugar"
+            self.dir = _signo(self.mama.x - self.x)
+            self.fin_modo = time.monotonic() + random.uniform(2, 4)
+            return
+        self.feliz = False
+
+    # -- cada fotograma ----------------------------------------------------------
+    def paso(self):
+        self.tick += 1
+        if self.agarrado():
+            pass
+        elif self.en_aire:
+            self.mover_en_aire()
+        elif self.plataforma:
+            self.pensar()
+        self.actualizar_dibujo()
+
+    def pensar(self):
+        m, ahora = self.mama, time.monotonic()
+        if m.persiguiendo and self.misma_plataforma(m):   # ¡huye!
+            self.juego_arbol = self.rascando = None
+            self.dir = _signo(self.x - m.x)
+            if self.andar(corriendo=True):
+                self.dir = -self.dir
+            return
+        if (self.modo in ("libre", "corretear", "acercarse", "quieto")
+                and self.rascar_pantalla()):
+            return
+        if (self.modo in ("libre", "corretear", "acercarse")
+                and self.jugar_con_arbol()):
+            return
+        if ahora >= self.fin_modo and self.modo != "saltando":
+            if self.modo == "acecho":
+                self.abalanzarse()
+                return
+            self.decidir()
+
+        if self.modo == "acercarse":
+            self.acercarse()
+        elif self.modo == "corretear":
+            if self.andar(corriendo=True):
+                self.dir = -self.dir
+            elif random.random() < 0.05:
+                self.saltito(feliz=False)
+        elif self.modo == "acecho":
+            self.dir = _signo(m.x - self.x)
+            self.estado = "acecho"
+            if not self.misma_plataforma(m):
+                self.modo = "libre"
+        elif self.modo == "dormir_junto":
+            if m.estado != "dormir" or not self.misma_plataforma(m):
+                self.fin_modo = min(self.fin_modo, ahora + random.uniform(0.5, 2))
+                self.modo = "quieto"
+        elif self.modo == "libre":
+            self.pensar_libre()
+        # "quieto": mantiene la pose hasta fin_modo
+
+    def acercarse(self):
+        m, ahora = self.mama, time.monotonic()
+        if m.en_aire or m.arrastrando or m.plataforma is None:
+            self.estado = "sentarse"
+            return
+        if self.misma_plataforma(m):
+            lado = 1 if self.x >= m.x else -1
+            dist = 62 * self.esc_base
+            if self.plan == "dormir_junto":      # pegado a la espalda de mamá
+                lado, dist = -m.dir, 50 * self.esc_base
+            x1, x2 = self.plataforma[0] + 25 * self.s, self.plataforma[1] - 25 * self.s
+            objetivo = m.x + lado * dist
+            if not x1 <= objetivo <= x2:
+                objetivo = m.x - lado * dist
+            dx = objetivo - self.x
+            if abs(dx) <= self.vel * 2.5:
+                self.llegar()
+                return
+            self.dir = _signo(dx)
+            if self.andar(corriendo=abs(dx) > 150 * self.esc_base):
+                self.llegar()
+        elif m.y < self.y - 15 * self.s:                 # mamá está más arriba
+            p = m.plataforma
+            if (p[0] + 15 * self.s < self.x < p[1] - 15 * self.s
+                    and self.alcanzable(p)):
+                self.saltar_a(min(max(m.x, p[0] + 30), p[1] - 30), p[2],
+                              22 * self.esc_base)
+                return
+            objetivo = min(max(m.x, p[0] + 40 * self.s), p[1] - 40 * self.s)
+            if abs(objetivo - self.x) <= max(30 * self.s, self.vel * 2.5):
+                # ya está debajo y no llega de un salto: se sienta a mirarla
+                # (antes daba media vuelta en cada fotograma y parecía temblar)
+                self.modo, self.fin_modo = "quieto", ahora + random.uniform(2, 4)
+                self.estado = "sentarse"
+                return
+            self.dir = _signo(objetivo - self.x)
+            if self.andar(corriendo=True):
+                self.modo, self.fin_modo = "quieto", ahora + 2
+                self.estado = "sentarse"                 # no llega: se sienta a mirar
+        else:                                            # mamá está más abajo
+            dx = m.x - self.x
+            self.dir = _signo(dx)
+            if abs(dx) < 25 * self.s and not self.en_suelo():
+                self.caer(0.0, atravesar=True)           # se deja caer
+                return
+            if self.andar(corriendo=True):
+                if self.en_suelo():
+                    self.modo, self.fin_modo = "quieto", ahora + 2
+                    self.estado = "sentarse"
+                else:
+                    self.caer(self.dir * self.vel * 1.5)
+
+    def llegar(self):
+        m, ahora = self.mama, time.monotonic()
+        self.dir = _signo(m.x - self.x)
+        if self.plan == "abalanzarse":
+            self.modo, self.estado = "acecho", "acecho"   # se agazapa y menea el trasero
+            self.fin_modo = ahora + random.uniform(1.2, 2.4)
+        elif self.plan == "dormir_junto":
+            self.modo, self.estado = "dormir_junto", "dormir"
+            self.dir = m.dir
+            self.fin_modo = ahora + random.uniform(*self.SIESTA)
+        else:
+            self.modo, self.estado = "quieto", "jugar"
+            self.fin_modo = ahora + random.uniform(3, 6)
+
+    def abalanzarse(self):
+        m = self.mama
+        if not self.misma_plataforma(m) or m.en_aire:
+            self.decidir()
+            return
+        self.modo = "saltando"
+        self.feliz = True
+        destino = m.x - _signo(m.x - self.x) * 22 * self.esc_base
+        self.saltar_a(destino, self.y, 40 * self.esc_base)
+
+
+def alternar_arbol(arbol):
+    arbol.mostrar(not arbol.isVisible())
+    if arbol.isVisible():
+        QTimer.singleShot(300, lambda: fijar_siempre_encima(arbol))
+        QTimer.singleShot(900, arbol.traer_gatos)
+
+
+# ---------------------------------------------------------------------------
+# Botón "Mis mascotas": si el programa ya está abierto, abre este menú
+# ---------------------------------------------------------------------------
+CANAL = f"gato-escritorio-{os.getuid()}"
+
+
+def avisar_al_abierto():
+    """True si ya había un programa abierto (y le pide que muestre el menú)."""
+    s = QLocalSocket()
+    s.connectToServer(CANAL)
+    if not s.waitForConnected(400):
+        return False
+    s.write(b"menu")
+    s.waitForBytesWritten(400)
+    s.disconnectFromServer()
+    return True
+
+
+class Mando:
+    """Escucha al botón y muestra el menú de las mascotas junto al ratón."""
+
+    def __init__(self, gatos, arbol):
+        self.gatos, self.arbol, self.abierto = gatos, arbol, False
+        QLocalServer.removeServer(CANAL)         # restos de un cierre brusco
+        self.servidor = QLocalServer()
+        self.servidor.setSocketOptions(QLocalServer.UserAccessOption)
+        self.servidor.newConnection.connect(self.llamada)
+        if not self.servidor.listen(CANAL):
+            print("[gato] el botón no podrá abrir el menú: "
+                  + self.servidor.errorString(), file=sys.stderr)
+
+    def llamada(self):
+        while self.servidor.hasPendingConnections():
+            self.servidor.nextPendingConnection().deleteLater()
+        QTimer.singleShot(150, self.menu)
+
+    def ver_gatos(self, visible):
+        for g in self.gatos:
+            g.setVisible(visible)
+            if visible:
+                QTimer.singleShot(300, lambda g=g: fijar_siempre_encima(g))
+        # Ocultos no gastan nada: se paran el movimiento y la lectura de ventanas
+        # (el primer gato lleva los temporizadores de todos)
+        for t in (self.gatos[0].timer, self.gatos[0].timer_ventanas):
+            if not visible:
+                t.stop()
+            elif not t.isActive():
+                t.start()
+
+    def llamar(self, pos):
+        """Los gatos caen junto al ratón."""
+        self.ver_gatos(True)
+        for i, g in enumerate(self.gatos):
+            g.ordenar("sentarse")
+            g.descanso_arbol = 0.0
+            g.persiguiendo = False
+            g.x, g.y = float(pos.x() + i * 110 * g.esc_base), float(pos.y())
+            g.caer()
+
+    def todos(self, estado):
+        self.ver_gatos(True)
+        for g in self.gatos:
+            g.ordenar(estado)
+
+    def menu(self):
+        if self.abierto:
+            return
+        self.abierto = True
+        pos = QCursor.pos()
+        visibles = self.gatos[0].isVisible()
+        m = QMenu()
+        m.addAction("Llamar a los gatos aquí", lambda: self.llamar(pos))
+        m.addAction("A pasear", lambda: self.todos("caminar"))
+        m.addAction("A dormir", lambda: self.todos("dormir"))
+        m.addSeparator()
+        m.addAction("Ocultar gatos" if visibles else "Mostrar gatos",
+                    lambda: self.ver_gatos(not visibles))
+        m.addAction("Ocultar árbol" if self.arbol.isVisible() else "Mostrar árbol",
+                    lambda: alternar_arbol(self.arbol))
+        m.addSeparator()
+        m.addAction("Cerrar mascotas", QApplication.quit)
+        m.exec_(pos)
+        self.abierto = False
+
+
+def main():
+    cfg = cargar_config()
+    app = QApplication(sys.argv)
+    app.setApplicationName("gato-escritorio")
+    app.setQuitOnLastWindowClosed(False)
+    if avisar_al_abierto():                      # no duplicar los gatos
+        return
+
+    avisos = []
+    if ES_WAYLAND:
+        avisos.append(
+            "Tu sesión es Wayland. wmctrl/xdotool no ven las ventanas nativas de "
+            "Wayland, así que el gato solo podrá caminar sobre la barra de tareas "
+            "(y quizá no quede siempre encima).\n\nPara la experiencia completa "
+            "inicia sesión en X11 (rueda dentada en la pantalla de acceso) o usa "
+            "una extensión de GNOME que exponga las ventanas.")
+    if not shutil.which("wmctrl"):
+        avisos.append("No encuentro wmctrl: el gato solo caminará sobre la barra "
+                      "de tareas.\nInstálalo con: sudo apt install wmctrl xdotool")
+    elif not shutil.which("xdotool"):
+        print("[gato] xdotool no instalado: no se distinguirán las ventanas "
+              "minimizadas (sudo apt install xdotool)", file=sys.stderr)
+    for aviso in avisos:
+        print("[gato] " + aviso.replace("\n", " "), file=sys.stderr)
+        QMessageBox.warning(None, "Gato de escritorio", aviso)
+
+    texto = None
+    if cfg.get("mostrar_texto") and str(cfg.get("texto", "")).strip():
+        texto = TextoSuperpuesto(cfg)
+        texto.show()
+        QTimer.singleShot(400, lambda: fijar_siempre_encima(texto))
+
+    gato = Gato(cfg, texto)
+    gato.arrancar()
+
+    opciones = cfg.get("gatito") or {}
+    if opciones.get("activo", True):
+        cfg_bebe = dict(cfg)
+        cfg_bebe.update(CONFIG_GATITO)
+        cfg_bebe.update(opciones)
+        cfg_bebe["bebe"] = True
+        gatito = Gatito(cfg_bebe, gato)
+        gato.seguidores.append(gatito)
+        gatito.arrancar()
+
+    # El árbol se crea siempre (aunque esté oculto) para poder mostrarlo del menú
+    cfg_arbol = dict(CONFIG_POR_DEFECTO["arbol"])
+    cfg_arbol.update(cfg.get("arbol") or {})
+    arbol = Arbol(cfg_arbol, gato.esc_base, RUTA_CONFIG, FLAGS_BASE)
+    gato.lector.ignorar.add(int(arbol.winId()))
+    arbol.gatos = [gato] + gato.seguidores
+    for g in arbol.gatos:
+        g.arbol = arbol
+    if cfg_arbol.get("activo", True):
+        arbol.show()
+        arbol.traer_gatos()
+    QTimer.singleShot(400, lambda: fijar_siempre_encima(arbol))
+    QTimer.singleShot(1200, arbol.traer_gatos)
+    app.mando = Mando(arbol.gatos, arbol)
+    sys.exit(app.exec_())
+
+
+if __name__ == "__main__":
+    main()
