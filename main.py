@@ -37,12 +37,13 @@ from PyQt5.QtCore import Qt, QTimer, QPointF, QRectF, QRect, QProcess
 from PyQt5.QtNetwork import QLocalServer, QLocalSocket
 from PyQt5.QtGui import (QCursor, QPainter, QColor, QPen, QPixmap, QPolygonF, QRegion,
                          QFont, QFontMetrics, QPainterPath, QBrush,
-                         QRadialGradient)
+                         QRadialGradient, QLinearGradient)
 from PyQt5.QtWidgets import QApplication, QWidget, QMenu, QMessageBox
 
 from arbol import Arbol, MEDIO_U
 from lagartija import Lagartija, soltar
 from muebles import Arenero, Comedero
+from pelota import Pelota
 
 DIR_APP = os.path.dirname(os.path.abspath(__file__))
 CONFIG_INCLUIDA = os.path.join(DIR_APP, "config.json")
@@ -65,7 +66,10 @@ CONFIG_POR_DEFECTO = {
     "escala": 0,                          # 0 = automática según la pantalla
     "color_pelaje": "#F5F2EE",
     "color_panza": "#FFFFFF",
-    "color_ojos": "#7CC4E8",
+    "color_ojos": "#A8B356",              # verde oliva
+    "calico": True,                       # tricolor, como Morgana
+    "color_naranja": "#C4692B",
+    "color_canela": "#D9A066",
     "color_contorno": "",                 # vacío = automático
     "rayas": False,                       # true = gato atigrado
     "color_rayas": "",                    # vacío = se calcula del pelaje
@@ -81,6 +85,8 @@ CONFIG_POR_DEFECTO = {
     "comedero": {"activo": True, "posicion": 0.27, "tamano": 1.0,
                  "cada_min_s": 240, "cada_max_s": 480},    # entre comidas
     "arenero": {"activo": True, "posicion": 0.07, "tamano": 1.0},
+    "pelota": {"activo": True, "tamano": 1.0},
+    "raton": {"activo": True},            # mirar y perseguir el puntero
     "velocidad": 1.2,                     # largo del paso
     "cadencia": 0.75,                     # ritmo de las patas (la gata, pausada)
     "calma": True,                        # párpados relajados
@@ -103,6 +109,7 @@ CONFIG_GATITO = {
     "color_pelaje": "#F7F4F0",
     "color_panza": "#FFFFFF",
     "color_ojos": "#8FD3F2",
+    "calico": False,
     "parche_ojo": False,
     "oreja_negra": False,
     "mancha_cola": "negra",               # "negra" (entera), "punta", true o false
@@ -175,6 +182,11 @@ class Paleta:
         self.calma = bool(cfg.get("calma"))
         self.oreja_negra = (QColor(cfg.get("color_parche") or "#1E1E22")
                             if cfg.get("oreja_negra") else None)
+        # Calicó: naranja y canela además del negro (cabeza, grupa y cola)
+        self.calico = bool(cfg.get("calico"))
+        self.naranja = QColor(cfg.get("color_naranja") or "#C4692B")
+        self.canela = QColor(cfg.get("color_canela") or "#D9A066")
+        self.negro = QColor(cfg.get("color_parche") or "#1E1E22")
         # Proporciones de bebé: cabezota, ojazos, cola corta, patitas grandes
         self.bebe = bool(cfg.get("bebe"))
         self.k_cabeza = 1.18 if self.bebe else 1.0
@@ -231,6 +243,36 @@ def forma_peluda(cx, cy, rx, ry, mechones, amp, peludo=True, giro_fase=0.0):
     return path
 
 
+def mancha_pelo(puntos, amp=0.9, paso=2.1):
+    """Mancha cerrada por `puntos` (en sentido horario) con borde de mechones."""
+    path = QPainterPath(QPointF(*puntos[0]))
+    for (x0, y0), (x1, y1) in zip(puntos, puntos[1:] + puntos[:1]):
+        largo = math.hypot(x1 - x0, y1 - y0)
+        if not largo:
+            continue
+        n = max(1, round(largo / paso))
+        nx, ny = (y1 - y0) / largo * amp, (x0 - x1) / largo * amp
+        for i in range(n):
+            a, b = (i + 0.65) / n, (i + 1) / n
+            path.lineTo(QPointF(x0 + (x1 - x0) * a + nx, y0 + (y1 - y0) * a + ny))
+            path.lineTo(QPointF(x0 + (x1 - x0) * b, y0 + (y1 - y0) * b))
+    path.closeSubpath()
+    return path
+
+
+def manchas_grupa(p, pal, silueta, x, y, k=1.0):
+    """Las manchas naranjas de la grupa, justo antes de la cola."""
+    p.save()
+    p.setClipPath(silueta)
+    p.setPen(Qt.NoPen)
+    p.setBrush(pal.naranja)
+    p.drawPath(forma_peluda(x, y, 5.4 * k, 4.6 * k, 10, 0.16, True, 0.4))
+    p.drawPath(forma_peluda(x + 10.5 * k, y - 5.6 * k, 4.2 * k, 2.5 * k, 9, 0.18, True, 0.2))
+    p.setBrush(pal.naranja.darker(128))
+    p.drawPath(forma_peluda(x - 2.2 * k, y + 1.2 * k, 2.8 * k, 2.5 * k, 8, 0.2, True))
+    p.restore()
+
+
 def dibujar_bola(p, pal, cx, cy, rx, ry, mechones=22, amp=0.07, color=None,
                  giro=0.0):
     if pal.fino != 1.0:            # caderas más finas, apoyadas igual
@@ -241,8 +283,85 @@ def dibujar_bola(p, pal, cx, cy, rx, ry, mechones=22, amp=0.07, color=None,
     p.rotate(giro)
     p.setPen(_pluma(pal.contorno, 1.5))
     p.setBrush(_relleno(pal, 0, 0, rx, ry, color))
-    p.drawPath(forma_peluda(0, 0, rx, ry, mechones, amp, pal.peludo))
+    silueta = forma_peluda(0, 0, rx, ry, mechones, amp, pal.peludo)
+    p.drawPath(silueta)
+    if pal.calico:                 # la cadera: ahí lleva las manchas naranjas
+        manchas_grupa(p, pal, silueta, -rx * 0.74, -ry * 0.42, 0.9)
     p.restore()
+
+
+def oreja_grande(p, pal, sx, borde):
+    """Oreja alta y abierta, rosada por dentro y con pelitos claros."""
+    oreja = QPainterPath(QPointF(sx * 3.8, -10.5))
+    oreja.quadTo(QPointF(sx * 10.5, -23), QPointF(sx * 16.2, -24.6))
+    oreja.quadTo(QPointF(sx * 18.6, -13), QPointF(sx * 15.4, -3))
+    oreja.closeSubpath()
+    p.setPen(borde)
+    p.setBrush(pal.pelo)
+    p.drawPath(oreja)
+    dentro = QPainterPath(QPointF(sx * 7.0, -10))
+    dentro.quadTo(QPointF(sx * 11.5, -20), QPointF(sx * 15.2, -21.8))
+    dentro.quadTo(QPointF(sx * 16.6, -13), QPointF(sx * 14.2, -5.5))
+    dentro.closeSubpath()
+    g = QLinearGradient(QPointF(sx * 15, -21), QPointF(sx * 9, -7))
+    g.setColorAt(0.0, QColor("#F3C3AE"))
+    g.setColorAt(1.0, pal.rosa)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QBrush(g))
+    p.drawPath(dentro)
+    p.setPen(_pluma(pal.pelo.lighter(103), 0.9))
+    for k in range(4):
+        p.drawLine(QPointF(sx * (9 + k * 1.2), -8.5),
+                   QPointF(sx * (9.2 + k * 1.7), -14 - k * 1.3))
+
+
+def marcas_calico(p, pal, cara, c, lado):
+    """Negro de la coronilla a su ojo izquierdo y dos toques naranjas."""
+    contorno = [(-6.2, -16), (19, -16), (19, -2.5), (14.6, 1.6), (11.4, 0.4),
+                (3.0, -0.2), (1.9, -4.2), (-0.6, -7.2), (-0.9, -10.6), (-4.6, -11.6)]
+    p.save()
+    p.setClipPath(cara)
+    p.setPen(Qt.NoPen)
+    p.translate(c, 0)
+    p.scale(lado, 1)
+    p.setBrush(pal.parche)
+    p.drawPath(mancha_pelo(contorno))
+    p.setBrush(pal.canela.darker(108))
+    p.drawPath(forma_peluda(5.4, -11.9, 3.1, 2.1, 9, 0.16, True, 0.3))
+    p.setBrush(pal.canela.lighter(108))
+    p.drawPath(forma_peluda(-5.4, -9.9, 1.9, 1.5, 8, 0.2, True, 0.5))
+    p.restore()
+
+
+def ojo_almendra(p, pal, ex, sx, sobre_parche, frente, mirada):
+    """Ojo rasgado verde oliva; la punta de fuera (sx) queda más alta."""
+    alto = 8.2 if frente else (5.6 if pal.calma else 7.4)
+    y = -1.5
+    ojo = QPainterPath(QPointF(ex - sx * 4.0, y + 1.3))
+    ojo.cubicTo(QPointF(ex - sx * 2.6, y - alto * 0.62),
+                QPointF(ex + sx * 2.2, y - alto * 0.78), QPointF(ex + sx * 4.3, y - 1.2))
+    ojo.cubicTo(QPointF(ex + sx * 3.0, y + 4.4),
+                QPointF(ex - sx * 1.6, y + 4.8), QPointF(ex - sx * 4.0, y + 1.3))
+    iris = QRadialGradient(QPointF(ex, y + 0.6), 4.6)
+    iris.setColorAt(0.0, pal.ojos.lighter(128))
+    iris.setColorAt(0.6, pal.ojos)
+    iris.setColorAt(1.0, pal.ojos.darker(150))
+    p.setPen(Qt.NoPen)
+    p.setBrush(QBrush(iris))
+    p.drawPath(ojo)
+    p.save()
+    p.setClipPath(ojo, Qt.IntersectClip)
+    p.setBrush(QColor(22, 20, 16))
+    if frente or mirada != (0.0, 0.0):     # pupilas dilatadas: atenta
+        p.drawEllipse(QPointF(ex + mirada[0], y + 0.1 + mirada[1]), 2.1, 2.8)
+    else:
+        p.drawEllipse(QPointF(ex + 0.3, y), 1.15, 3.3)
+    p.restore()
+    p.setBrush(Qt.white)
+    p.drawEllipse(QPointF(ex + 1.3, y - 1.1), 0.85, 0.85)
+    p.setBrush(Qt.NoBrush)
+    p.setPen(_pluma(QColor(8, 8, 10) if sobre_parche else pal.contorno, 1.1))
+    p.drawPath(ojo)
 
 
 def dibujar_cabeza(p, pal, cx, cy, ojos="abiertos", giro=0.0, lengua=False,
@@ -259,6 +378,9 @@ def dibujar_cabeza(p, pal, cx, cy, ojos="abiertos", giro=0.0, lengua=False,
     borde = _pluma(pal.contorno, 1.5)
     # Orejas (redondeadas, con mechón interior)
     for sx in (-1, 1):
+        if pal.calico:
+            oreja_grande(p, pal, sx, borde)
+            continue
         oreja = QPainterPath(QPointF(sx * 3.5, -10.5))
         oreja.quadTo(QPointF(sx * 10, -23), QPointF(sx * 13.5, -21))
         oreja.quadTo(QPointF(sx * 16, -12), QPointF(sx * 15, -4))
@@ -304,7 +426,9 @@ def dibujar_cabeza(p, pal, cx, cy, ojos="abiertos", giro=0.0, lengua=False,
     p.setBrush(_relleno(pal, 0, 0, 17, 14))
     p.drawPath(cara)
     # Parche negro alrededor de un ojo
-    if pal.parche is not None:
+    if pal.parche is not None and pal.calico:
+        marcas_calico(p, pal, cara, (ojo_der if lado > 0 else ojo_izq) - 6.8 * lado, lado)
+    elif pal.parche is not None:
         p.save()
         p.setClipPath(cara)
         p.setPen(Qt.NoPen)
@@ -328,6 +452,9 @@ def dibujar_cabeza(p, pal, cx, cy, ojos="abiertos", giro=0.0, lengua=False,
     p.setPen(Qt.NoPen)
     p.setBrush(pal.panza)
     p.drawEllipse(QPointF(nx, 5.8), 7.2, 5.0)
+    if pal.calico:                 # puente de la nariz rosado
+        p.setBrush(QColor(246, 196, 200, 120))
+        p.drawEllipse(QPointF(nx, 1.6), 2.3, 3.0)
     p.setBrush(pal.rubor)
     p.drawEllipse(QPointF(nx - 11.2, 5), 3.2, 2.0)
     p.drawEllipse(QPointF(nx + 11.2, 5), 3.2, 2.0)
@@ -336,7 +463,9 @@ def dibujar_cabeza(p, pal, cx, cy, ojos="abiertos", giro=0.0, lengua=False,
         sobre_parche = pal.parche is not None and ex * lado > 0
         trazo = _pluma(QColor(15, 15, 18) if sobre_parche else pal.contorno, 1.3)
         p.setPen(trazo)
-        if ojos == "abiertos":
+        if ojos == "abiertos" and pal.calico:
+            ojo_almendra(p, pal, ex, -1 if ex < 0 else 1, sobre_parche, frente, mirada)
+        elif ojos == "abiertos":
             k = pal.k_ojos
             p.setBrush(pal.ojos)
             p.drawEllipse(QPointF(ex, -1.8), 3.4 * k, 3.8 * k)
@@ -346,7 +475,8 @@ def dibujar_cabeza(p, pal, cx, cy, ojos="abiertos", giro=0.0, lengua=False,
                 p.drawEllipse(QPointF(ex + mirada[0], -1.6 + mirada[1]),
                               2.2 * k, (2.8 - abs(mirada[1]) * 0.4) * k)
             elif pal.bebe:   # pupilas redondas y grandes
-                p.drawEllipse(QPointF(ex + 0.3, -1.4), 2.3, 2.8)
+                p.drawEllipse(QPointF(ex + 0.3 + mirada[0], -1.4 + mirada[1]), 2.3,
+                              2.8 - abs(mirada[1]) * 0.4)
             else:
                 p.drawEllipse(QPointF(ex + 0.3, -1.6), 1.3, 3.0)
             p.setBrush(Qt.white)
@@ -403,8 +533,65 @@ def dibujar_cabeza(p, pal, cx, cy, ojos="abiertos", giro=0.0, lengua=False,
     p.restore()
 
 
+# Franjas de la cola de la base a la punta: (hasta dónde, color de la paleta)
+FRANJAS_COLA = ((0.20, "naranja"), (0.34, "negro"), (0.52, "canela"),
+                (0.68, "negro"), (0.83, "canela"), (1.01, "negro"))
+
+
+def dibujar_cola_calico(p, pal, a, c1, c2, b):
+    """Cola muy tupida, que se ensancha, a franjas naranja, canela y negro."""
+    n, pts = 44, []
+    for i in range(n + 1):
+        t = i / n
+        u = 1 - t
+        x, y = (u ** 3 * a[k] + 3 * u * u * t * c1[k] + 3 * u * t * t * c2[k]
+                + t ** 3 * b[k] for k in (0, 1))
+        r = 4.3 + 3.5 * math.sin(math.pi * min(1.0, t * 1.1) * 0.62)
+        if t > 0.86:               # la punta se afina
+            r *= 1 - (t - 0.86) * 1.9
+        pts.append((t, x, y, r))
+    pelos = []                     # mechones cortos a los dos lados
+    for i in range(3, n, 3):
+        t, x, y, r = pts[i]
+        dx, dy = pts[i + 1][1] - pts[i - 1][1], pts[i + 1][2] - pts[i - 1][2]
+        d = math.hypot(dx, dy) or 1.0
+        dx, dy = dx / d, dy / d
+        for s in (-1, 1):
+            nx, ny = -dy * s, dx * s
+            pelos.append((t, QPolygonF([
+                QPointF(x + nx * r * 0.9 - dx * 1.5, y + ny * r * 0.9 - dy * 1.5),
+                QPointF(x + nx * (r + 0.9) + dx * 2.0, y + ny * (r + 0.9) + dy * 2.0),
+                QPointF(x + nx * r * 0.8 + dx * 1.2, y + ny * r * 0.8 + dy * 1.2)])))
+    _, x, y, r = pts[-1]
+    punta = forma_peluda(x, y, r + 0.8, r + 0.8, 7, 0.24, True)
+    p.setBrush(pal.contorno)
+    p.setPen(Qt.NoPen)
+    for _, x, y, r in pts:
+        p.drawEllipse(QPointF(x, y), r + 1.3, r + 1.3)
+    p.setPen(_pluma(pal.contorno, 2.4))
+    for _, pelo in pelos:
+        p.drawPolygon(pelo)
+    p.drawPath(punta)
+
+    def color(t):
+        return getattr(pal, next(c for hasta, c in FRANJAS_COLA if t < hasta))
+
+    p.setPen(Qt.NoPen)
+    for t, x, y, r in pts:
+        p.setBrush(color(t))
+        p.drawEllipse(QPointF(x, y), r, r)
+    p.setBrush(pal.negro)
+    p.drawPath(punta)
+    for t, pelo in pelos:
+        p.setBrush(color(t))
+        p.drawPolygon(pelo)
+
+
 def dibujar_cola(p, pal, a, c1, c2, b):
     """Cola esponjosa: círculos solapados a lo largo de una curva."""
+    if pal.calico:
+        dibujar_cola_calico(p, pal, a, c1, c2, b)
+        return
     largo, grosor = pal.k_cola
     if largo != 1.0:
         c1, c2, b = [(a[0] + (q[0] - a[0]) * largo, a[1] + (q[1] - a[1]) * largo)
@@ -599,7 +786,7 @@ def dibujar_pata(p, pal, x, y, largo, angulo=0.0, color=None):
 
 
 def dibujar_cuerpo(p, pal, cx, cy, rx, ry, giro=0.0, rayas=3,
-                   mancha=(-0.34, -0.42)):
+                   mancha=(-0.34, -0.42), grupa=False):
     if pal.bebe:
         rx, ry = rx * 0.94, ry * 1.04
     if pal.fino != 1.0:
@@ -632,6 +819,8 @@ def dibujar_cuerpo(p, pal, cx, cy, rx, ry, giro=0.0, rayas=3,
         for i in range(5):
             x = -rx * 0.6 + i * rx * 0.3
             p.drawLine(QPointF(x, -ry * 0.55), QPointF(x - 1.8, -ry * 0.3))
+    if pal.calico and grupa:
+        manchas_grupa(p, pal, cuerpo, -rx * 0.82, -ry * 0.38)
     if pal.mancha_cuerpo is not None:
         p.setClipPath(cuerpo)
         p.setPen(Qt.NoPen)
@@ -739,6 +928,11 @@ def dibujar_rascar(p, pal, f):
             p.drawEllipse(QPointF(x + d, y - 2.1 + abs(d) * 0.25), 1.0, 1.0)
 
 
+def mirada_atenta(f):
+    """Fotogramas 12-15: mira al frente; 18-21: mira hacia arriba."""
+    return (1.1, -1.1) if f >= 18 else (1.2, 0.0) if f >= 12 else (0.0, 0.0)
+
+
 def dibujar_gato(p, pal, estado, f):
     """Dibuja el gato mirando a la derecha en la caja de 100x80 unidades."""
     if estado == "frente":
@@ -781,7 +975,7 @@ def dibujar_gato(p, pal, estado, f):
         # Cola alta con la punta curvada en gancho, meciéndose despacio
         dibujar_cola(p, pal, (22, 47 - cadera), (8, 40 + osc),
                      (8 + 2 * osc, 14), (18 + 3 * osc, 9))
-        dibujar_cuerpo(p, pal, 47, 51 - bob, 28, 16.5, giro=inclin)
+        dibujar_cuerpo(p, pal, 47, 51 - bob, 28, 16.5, giro=inclin, grupa=True)
         # Omóplato que asoma en el lomo al apoyar la pata delantera
         p.setPen(Qt.NoPen)
         p.setBrush(pal.pelo)
@@ -832,7 +1026,7 @@ def dibujar_gato(p, pal, estado, f):
         dibujar_pata(p, pal, 62, 63, 14, 0, pal.lejos)
         if estado == "sentarse":
             dibujar_pata(p, pal, 53, 63, 14, 0)
-            dibujar_cabeza(p, pal, 55, 27,
+            dibujar_cabeza(p, pal, 55, 27, mirada=mirada_atenta(f),
                            ojos="cerrados" if f % 6 == 5 else "abiertos")
         elif estado == "jugar":      # zarpazos al aire
             dibujar_cabeza(p, pal, 56, 28, giro=-4)
@@ -851,12 +1045,12 @@ def dibujar_gato(p, pal, estado, f):
         dibujar_cuerpo(p, pal, 48, 66, 30, 12.5)
         for dy, col in ((-3, pal.lejos), (1.5, None)):
             dibujar_pata(p, pal, 62, 72 + dy, 17, -90, col)
-        dibujar_cabeza(p, pal, 76, 52,
+        dibujar_cabeza(p, pal, 76, 52, mirada=mirada_atenta(f),
                        ojos="cerrados" if f % 6 == 5 else "abiertos")
 
     elif estado == "dormir":
         resp = math.sin(f * math.pi / 2) * 0.9
-        dibujar_cuerpo(p, pal, 47, 64 - resp / 2, 29, 14.5 + resp, rayas=3)
+        dibujar_cuerpo(p, pal, 47, 64 - resp / 2, 29, 14.5 + resp, rayas=3, grupa=True)
         dibujar_cola(p, pal, (24, 66), (22, 73), (56, 72), (82, 68))
         dibujar_cabeza(p, pal, 70, 60, ojos="cerrados", giro=18)
 
@@ -868,7 +1062,7 @@ def dibujar_gato(p, pal, estado, f):
         dibujar_pata(p, pal, 35, 56, 16, 35, pal.lejos)
         dibujar_pata(p, pal, 63, 53, 16, -40, pal.lejos)
         dibujar_cola(p, pal, (23, 47), (12, 44), (5, 38), (2, 27))
-        dibujar_cuerpo(p, pal, 47, 48, 28, 16, giro=giro)
+        dibujar_cuerpo(p, pal, 47, 48, 28, 16, giro=giro, grupa=True)
         dibujar_pata(p, pal, 30, 57, 16, 45)
         dibujar_pata(p, pal, 59, 55, 16, -50 if f != 3 else -10)
         dibujar_cabeza(p, pal, 77, 33 if sube else 39,
@@ -890,11 +1084,11 @@ def dibujar_zzz(p, f, direccion):
 
 # Zona clicable de cada estado (unidades, mirando a la derecha)
 ZONAS = {
-    "caminar": (-6, 0, 102, 80), "saltar": (-8, 4, 106, 76),
-    "sentarse": (2, 6, 74, 74), "acicalarse": (2, 6, 74, 74),
-    "tumbarse": (0, 34, 96, 46), "dormir": (12, 8, 88, 72),
-    "jugar": (2, 6, 92, 74), "acecho": (-4, 30, 104, 50),
-    "comer": (-6, 14, 106, 66), "arenero": (-4, 6, 88, 74),
+    "caminar": (-6, -1, 109, 82), "saltar": (-8, 4, 111, 76),
+    "sentarse": (-3, -3, 84, 83), "acicalarse": (-3, -3, 86, 83),
+    "tumbarse": (-4, 22, 106, 59), "dormir": (12, 8, 88, 74),
+    "jugar": (-3, -3, 97, 83), "acecho": (-11, 28, 115, 53),
+    "comer": (-11, 14, 114, 68), "arenero": (-7, 6, 91, 74),
     "frente": (14, -12, 80, 96),
     "rascar": (14, -40, 80, 124),
 }
@@ -1145,6 +1339,25 @@ class TextoSuperpuesto(QWidget):
         p.drawPath(camino)
 
 
+class Raton:
+    """Dónde está el puntero y cuánto se mueve. Lo lee la gata una vez por paso."""
+    def __init__(self):
+        self.x = self.y = None
+        self.rapidez = 0.0                # píxeles por fotograma, suavizada
+        self.quieto = 10 ** 6             # fotogramas sin moverse
+
+    def leer(self):
+        q = QCursor.pos()
+        return q.x(), q.y()
+
+    def paso(self):
+        x, y = self.leer()
+        d = 0 if self.x is None else math.hypot(x - self.x, y - self.y)
+        self.x, self.y = x, y
+        self.rapidez = 0.7 * self.rapidez + 0.3 * d
+        self.quieto = 0 if d > 2 else self.quieto + 1
+
+
 def _signo(v):
     return 1 if v >= 0 else -1
 
@@ -1162,6 +1375,12 @@ class Gato(QWidget):
     PROB_SUBIR = 0.010                 # saltar a una ventana, por fotograma
     VISTA_CAZA = 700                   # a qué distancia ve la lagartija
     PROB_SALTO_CAZA = 0.03             # abalanzarse sobre ella, por fotograma
+    GUSTO_PELOTA = 0.45                # ir a por ella cuando la lanzas
+    DESPERTAR_PELOTA = 0.05            # ídem, si está dormida
+    CADA_PELOTA = (180, 400)           # jugar con ella por su cuenta, segundos
+    TRAER_PELOTA = 0.15                # devolvértela en vez de darle zarpazos
+    GANAS_RATON = 0.02                 # perseguir el puntero, por fotograma
+    DESCANSO_RATON = (60, 140)
 
     def __init__(self, cfg, texto=None, lector=None, titulo="gato-escritorio"):
         super().__init__(None, FLAGS_BASE | Qt.WindowDoesNotAcceptFocus)
@@ -1221,6 +1440,17 @@ class Gato(QWidget):
         self.lagartija = None
         self.cazando = False
         self.descanso_caza = 0.0
+        self.pelota = None
+        self.juego_pelota = None      # "ir" o "llevar" (en la boca)
+        self.fin_pelota = 0.0
+        self.prox_pelota = time.monotonic() + random.uniform(*self.CADA_PELOTA)
+        self.tiro_visto = 0           # último lanzamiento sobre el que decidió
+        self.pausa_pelota = 0         # fotogramas con la pata en alto
+        self.raton = Raton()
+        self.siguiendo = False        # persigue el puntero
+        self.fin_raton = self.descanso_raton = 0.0
+        self.atento = None            # "frente" o "arriba": mira el puntero
+        self.ultimo_giro = 0
         self.comedero = self.arenero = None
         self.rutina = None            # ver rutina_diaria()
         self.fin_rutina = 0.0
@@ -1331,6 +1561,10 @@ class Gato(QWidget):
         self.feliz = feliz
         self.saltar_a(self.x, self.y, 26 * self.esc_base)
 
+    def dejar_juegos(self):
+        self.juego_arbol = self.rascando = self.juego_pelota = None
+        self.siguiendo = False
+
     def agarrado(self):
         return self.arrastrando or self.pulsado is not None
 
@@ -1438,16 +1672,18 @@ class Gato(QWidget):
 
     def paso(self):
         self.tick += 1
+        self.raton.paso()
         if self.agarrado():
             pass
         elif self.en_aire:
             self.mover_en_aire()
         elif self.plataforma:
             self.pensar()
+        self.mirar_raton()
         self.actualizar_dibujo()
         for bebe in self.seguidores:          # un solo temporizador para todos
             bebe.paso()
-        for cosa in (self.lagartija, self.comedero, self.arenero):
+        for cosa in (self.lagartija, self.pelota, self.comedero, self.arenero):
             if cosa is not None:
                 cosa.paso()
 
@@ -1455,10 +1691,11 @@ class Gato(QWidget):
         if self.cazar():
             return
         if self.persiguiendo:
-            self.juego_arbol = self.rascando = None
+            self.dejar_juegos()
             self.perseguir()
             return
-        if self.rutina_diaria() or self.rascar_pantalla() or self.jugar_con_arbol():
+        if (self.rutina_diaria() or self.jugar_con_pelota() or self.seguir_raton()
+                or self.rascar_pantalla() or self.jugar_con_arbol()):
             return
         self.pensar_libre()
 
@@ -1502,7 +1739,8 @@ class Gato(QWidget):
         if not self.cazando:
             self.cazando = True
             self.persiguiendo = False
-            self.juego_arbol = self.rascando = self.meta = None
+            self.dejar_juegos()
+            self.meta = None
             self.cancelar_rutina()               # ya volverá a comer luego
         if not self.en_suelo():                  # baja de la ventana
             self.caer(self.dir * self.vel, atravesar=True)
@@ -1533,6 +1771,139 @@ class Gato(QWidget):
         self.cambiar_estado(estado)
         self.proximo_cambio = time.monotonic() + segundos
 
+    # -- la pelota ---------------------------------------------------------------
+    def quiere_pelota(self):
+        b, ahora = self.pelota, time.monotonic()
+        dormido = self.estado == "dormir"
+        if b.lanzamiento != self.tiro_visto:     # la acaban de lanzar
+            self.tiro_visto = b.lanzamiento
+            return random.random() < (self.DESPERTAR_PELOTA if dormido
+                                      else self.GUSTO_PELOTA)
+        return (not dormido and ahora >= self.prox_pelota and b.quieta
+                and self.en_suelo() and abs(b.x - self.x) < 900 * self.esc_base)
+
+    def jugar_con_pelota(self):
+        """Va a por la pelota, le da zarpazos o la trae en la boca.
+        Devuelve True mientras juega con ella."""
+        b, ahora = self.pelota, time.monotonic()
+        if (b is None or not b.disponible(self) or not self.isVisible()
+                or b.suelo()[3] != self.buscar_suelo(self.x)[3]):
+            if self.juego_pelota is not None:
+                self.terminar_pelota()
+                return True
+            return False
+        if self.juego_pelota is None:
+            if not self.quiere_pelota():
+                return False
+            self.dejar_juegos()
+            self.meta = None
+            self.juego_pelota = "ir"
+            self.fin_pelota = ahora + random.uniform(9, 15)
+        if ahora >= self.fin_pelota:
+            self.terminar_pelota()
+            return True
+        if not self.en_suelo():                  # baja de la ventana
+            self.caer(self.dir * self.vel, atravesar=True)
+            return True
+        if self.juego_pelota == "llevar":
+            dx = b.origen - self.x
+            if abs(dx) > self.vel * 2.5:
+                self.dir = _signo(dx)
+                if not self.andar(corriendo=abs(dx) > 200 * self.esc_base):
+                    return True
+            b.soltar()                           # ahí la tienes
+            b.origen = None
+            self.terminar_pelota()
+            return True
+        dx = b.x - self.x
+        if abs(dx) > self.vel * 2.5:             # con margen: si no, tiembla
+            self.dir = _signo(dx)
+        if b.pulsada is not None:                # la tienes tú: no le quita ojo
+            self.estado = "acecho"
+            return True
+        if self.tick < self.pausa_pelota:
+            self.estado = "jugar"
+            return True
+        if abs(dx) > 36 * self.s:
+            if self.andar(corriendo=True):       # pegada al borde
+                self.estado = "acecho"
+            return True
+        if not b.al_alcance(self):               # espera a que baje
+            self.estado = "acecho"
+            return True
+        if b.origen is not None and random.random() < self.TRAER_PELOTA:
+            self.juego_pelota = "llevar"
+            self.fin_pelota = ahora + 25
+            b.coger(self)
+            return True
+        b.origen = None                          # prefiere jugar él
+        b.golpear(self.dir, 1.0)
+        self.estado = "jugar"
+        self.pausa_pelota = self.tick + 8
+        return True
+
+    def terminar_pelota(self):
+        self.juego_pelota = None
+        self.prox_pelota = time.monotonic() + random.uniform(*self.CADA_PELOTA)
+        self.reposar("sentarse", random.uniform(2, 4))
+
+    # -- el puntero del ratón -------------------------------------------------------
+    def raton_cerca(self, alcance):
+        """¿El puntero anda por encima de mi suelo y a poca altura?"""
+        r = self.raton
+        return (r.x is not None and (self.cfg.get("raton") or {}).get("activo", True)
+                and self.isVisible() and self.plataforma is not None
+                and self.plataforma[0] <= r.x <= self.plataforma[1]
+                and -10 * self.esc_base < self.y - r.y < 170 * self.esc_base
+                and abs(r.x - self.x) < alcance * self.esc_base)
+
+    def seguir_raton(self):
+        """Persigue el puntero un ratito. Se queda a su lado, sin taparlo."""
+        r, ahora = self.raton, time.monotonic()
+        if not self.siguiendo:
+            if (self.estado == "dormir" or ahora < self.descanso_raton
+                    or r.quieto > 4 or r.rapidez < 3 * self.esc_base
+                    or not self.raton_cerca(420)
+                    or random.random() >= self.GANAS_RATON):
+                return False
+            self.dejar_juegos()
+            self.meta = None
+            self.siguiendo = True
+            self.fin_raton = ahora + random.uniform(4, 8)
+        if ahora >= self.fin_raton or r.quieto > 40 or not self.raton_cerca(700):
+            self.siguiendo = False
+            self.descanso_raton = ahora + random.uniform(*self.DESCANSO_RATON)
+            self.reposar("sentarse", random.uniform(2, 4))
+            return True
+        lado = 1 if self.x >= r.x else -1
+        dx = r.x + lado * 62 * self.s - self.x
+        if abs(dx) > max(self.vel * 2.5, 8 * self.s):
+            self.dir = _signo(dx)
+            if not self.andar(corriendo=abs(dx) > 50 * self.s):
+                return True
+        self.dir = -lado
+        self.estado = "jugar" if self.y - r.y < 90 * self.s else "acecho"
+        return True
+
+    def mirar_raton(self):
+        """Sentado o tumbado sigue el puntero con la mirada."""
+        r, antes = self.raton, self.atento
+        self.atento = None
+        if (self.estado not in ("sentarse", "tumbarse") or self.en_aire
+                or self.agarrado() or self.rutina or self.juego_arbol
+                or self.rascando or r.x is None or r.quieto > 45
+                or not (self.cfg.get("raton") or {}).get("activo", True)):
+            return
+        dx, alto = r.x - self.x, self.y - 50 * self.s - r.y
+        if math.hypot(dx, alto) > 520 * self.esc_base:
+            return
+        if (dx * self.dir < -45 * self.s         # se gira, pero no a cada rato
+                and self.tick - self.ultimo_giro > 12):
+            self.dir = -self.dir
+            self.ultimo_giro = self.tick
+        margen = 0.45 if antes == "arriba" else 0.6
+        self.atento = "arriba" if alto > abs(dx) * margen else "frente"
+
     # -- comer, beber y arenero ------------------------------------------------------
     def rutina_diaria(self):
         """Come, bebe y al rato va al arenero. Devuelve True mientras está en ello.
@@ -1553,7 +1924,8 @@ class Gato(QWidget):
                 self.empezar("ir_comida", 90)
             else:
                 return False
-            self.juego_arbol = self.rascando = self.meta = None
+            self.dejar_juegos()
+            self.meta = None
         paso = self.rutina
         mueble = (self.arenero if paso in ("ir_arenero", "cavar", "necesidad", "tapar")
                   else self.comedero)
@@ -1609,6 +1981,7 @@ class Gato(QWidget):
                 self.empezar("necesidad", random.uniform(3, 4.5))
             elif paso == "necesidad":
                 mueble.ensuciar()
+                self.prox_arenero = None         # hecho, aunque no llegue a taparlo
                 self.dir = -self.dir             # se da la vuelta para taparlo
                 self.empezar("tapar", 2.2)
             else:
@@ -1760,9 +2133,10 @@ class Gato(QWidget):
         self.cazando = False
         self.descanso_caza = time.monotonic() + 20
         self.cancelar_rutina()
-        self.juego_arbol = self.rascando = None
+        self.dejar_juegos()
         self.descanso_rascar = time.monotonic() + 20
-        self.descanso_arbol = time.monotonic() + 20
+        self.descanso_arbol = self.descanso_raton = time.monotonic() + 20
+        self.prox_pelota = max(self.prox_pelota, time.monotonic() + 20)
         self.cambiar_estado(estado)
 
     def perseguir(self):
@@ -1786,7 +2160,8 @@ class Gato(QWidget):
 
     def reaccionar_juego(self, bebe):
         """El gatito se le ha abalanzado."""
-        if self.en_aire or self.arrastrando or self.persiguiendo or self.rutina:
+        if (self.en_aire or self.arrastrando or self.persiguiendo or self.rutina
+                or self.juego_pelota or self.siguiendo):
             return
         ahora = time.monotonic()
         if self.estado == "dormir":
@@ -1863,6 +2238,8 @@ class Gato(QWidget):
             return "comer", (t // 3) % 4 + (4 if self.estado == "beber" else 0)
         if self.estado == "arenero":
             return "arenero", (t // 2) % 2
+        if self.atento:
+            return self.estado, (18 if self.atento == "arriba" else 12) + (t // 7) % 4
         return self.estado, (t // 7) % 6
 
     def pixmap(self, estado, f, direccion):
@@ -1947,7 +2324,7 @@ class Gato(QWidget):
             self.plataforma = None
             self.persiguiendo = False
             self.cancelar_rutina()
-            self.juego_arbol = self.rascando = None
+            self.dejar_juegos()
             self.descanso_rascar = 0.0
             if self.companero() is not None:     # te lo llevas: el otro reacciona
                 self.companero().descanso_rascar = 0.0
@@ -2005,9 +2382,15 @@ class Gatito(Gato):
     PROB_SUBIR = 0.020
     VISTA_CAZA = 1400
     PROB_SALTO_CAZA = 0.10
+    GUSTO_PELOTA, DESPERTAR_PELOTA = 0.95, 0.8
+    CADA_PELOTA = (50, 120)
+    TRAER_PELOTA = 0.75
+    GANAS_RATON = 0.08
+    DESCANSO_RATON = (20, 50)
 
     def __init__(self, cfg, mama):
         super().__init__(cfg, lector=mama.lector, titulo="gato-escritorio-gatito")
+        self.raton = mama.raton
         self.mama = mama
         self.modo = "libre"
         self.plan = None
@@ -2096,6 +2479,7 @@ class Gatito(Gato):
             self.mover_en_aire()
         elif self.plataforma:
             self.pensar()
+        self.mirar_raton()
         self.actualizar_dibujo()
 
     def pensar(self):
@@ -2103,13 +2487,20 @@ class Gatito(Gato):
         if self.cazar():
             return
         if m.persiguiendo and self.misma_plataforma(m):   # ¡huye!
-            self.juego_arbol = self.rascando = None
+            self.dejar_juegos()
             self.dir = _signo(self.x - m.x)
             if self.andar(corriendo=True):
                 self.dir = -self.dir
             return
         if ((self.rutina or self.modo in ("libre", "corretear", "acercarse", "quieto"))
                 and self.rutina_diaria()):
+            return
+        if ((self.juego_pelota or self.modo in ("libre", "corretear", "acercarse",
+                                                "quieto", "dormir_junto"))
+                and self.jugar_con_pelota()):
+            return
+        if ((self.siguiendo or self.modo in ("libre", "corretear", "quieto"))
+                and self.seguir_raton()):
             return
         if (self.modo in ("libre", "corretear", "acercarse", "quieto")
                 and self.rascar_pantalla()):
@@ -2273,6 +2664,8 @@ class Mando:
         lag = self.gatos[0].lagartija
         if lag is not None and not visible:
             lag.irse()
+        if self.gatos[0].pelota is not None:
+            self.gatos[0].pelota.con_gatos(visible)
         # Ocultos no gastan nada: se paran el movimiento y la lectura de ventanas
         # (el primer gato lleva los temporizadores de todos)
         for t in (self.gatos[0].timer, self.gatos[0].timer_ventanas):
@@ -2313,6 +2706,24 @@ class Mando:
             g.descanso_caza = 0.0
         soltar(lag)
 
+    def lanzar_pelota(self, pos):
+        self.ver_gatos(True)
+        self.gatos[0].pelota.lanzar_desde(pos)
+
+    def alternar_raton(self):
+        """Los gatos hacen caso del puntero, o no. Se recuerda en config.json."""
+        valor = not (self.gatos[0].cfg.get("raton") or {}).get("activo", True)
+        for g in self.gatos:
+            g.cfg["raton"] = {"activo": valor}
+        try:
+            with open(RUTA_CONFIG, encoding="utf-8") as f:
+                cfg = json.load(f)
+            cfg["raton"] = {"activo": valor}
+            with open(RUTA_CONFIG, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, ensure_ascii=False, indent=2)
+        except (OSError, ValueError) as e:
+            print(f"[gato] no pude guardar los ajustes: {e}", file=sys.stderr)
+
     def menu(self):
         if self.abierto:
             return
@@ -2326,6 +2737,9 @@ class Mando:
         lag = self.gatos[0].lagartija
         if lag is not None:
             m.addAction("Soltar la lagartija", lambda: self.soltar_lagartija(lag))
+        pelota = self.gatos[0].pelota
+        if pelota is not None:
+            m.addAction("Lanzar la pelota", lambda: self.lanzar_pelota(pos))
         if self.gatos[0].comedero is not None:
             m.addAction("Darles de comer", self.dar_de_comer)
         m.addSeparator()
@@ -2337,6 +2751,12 @@ class Mando:
             if mueble is not None:
                 m.addAction(("Ocultar " if mueble.isVisible() else "Mostrar ")
                             + mueble.CLAVE, lambda mu=mueble: alternar_arbol(mu))
+        if pelota is not None:
+            m.addAction("Ocultar pelota" if pelota.activa else "Mostrar pelota",
+                        lambda: pelota.mostrar(not pelota.activa))
+        sigue = (self.gatos[0].cfg.get("raton") or {}).get("activo", True)
+        m.addAction("No seguir el ratón" if sigue else "Seguir el ratón",
+                    self.alternar_raton)
         m.addSeparator()
         m.addAction("Cerrar mascotas", QApplication.quit)
         m.exec_(pos)
@@ -2426,6 +2846,15 @@ def main():
     gato.lector.ignorar.add(int(lagartija.winId()))
     for g in arbol.gatos:
         g.lagartija = lagartija
+    cfg_pelota = dict(CONFIG_POR_DEFECTO["pelota"])
+    cfg_pelota.update(cfg.get("pelota") or {})
+    pelota = Pelota(cfg_pelota, arbol.gatos, FLAGS_BASE, RUTA_CONFIG)
+    gato.lector.ignorar.add(int(pelota.winId()))
+    for g in arbol.gatos:
+        g.pelota = pelota
+    pelota.con_gatos(True)
+    QTimer.singleShot(400, lambda: fijar_siempre_encima(pelota))
+
     app.mando = Mando(arbol.gatos, arbol)
     sys.exit(app.exec_())
 

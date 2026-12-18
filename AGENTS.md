@@ -19,7 +19,10 @@ falso y llaman a `gata.paso()`. El gato mediano avanza dentro de ese mismo paso.
 - El mediano mide el 70 % de la gata, es más delgado, rápido y juguetón; tiene la
   cola negra, la oreja izquierda blanca, una manchita en el cuerpo y otra que
   sube de su ojo derecho y cubre la mitad interior de la oreja derecha. La gata
-  tiene el parche en el ojo izquierdo. Izquierda y derecha son **las del gato**, y no
+  es calicó, copiada de las fotos de Morgana (`calico`): ojos verde oliva, orejas
+  grandes, negro de la coronilla al ojo izquierdo con toques naranjas, manchas
+  naranjas solo en la grupa y cola tupida a franjas (`FRANJAS_COLA`); patas, pecho
+  y lomo blancos. Izquierda y derecha son **las del gato**, y no
   cambian al girarse (`Paleta.espejo`).
 - Al agarrarlos, cara y cuerpo se ponen de frente, mirando al usuario.
 - Juegan con el árbol **solo** si ya están cerca; nunca van a buscarlo.
@@ -28,6 +31,9 @@ falso y llaman a `gata.paso()`. El gato mediano avanza dentro de ese mismo paso.
 - De vez en cuando aparece una lagartija y los gatos la persiguen. Nunca le hacen
   daño: si la atrapan, juegan un momento y se escapa.
 - De vez en cuando comen y beben en el comedero; **después de comer** van al arenero.
+- Le lanza la pelota al gatito y él la trae en la boca; la gata juega a veces.
+- Siguen el puntero con la mirada y, si se mueve cerca del suelo, lo persiguen un
+  rato. Nunca se ponen encima: taparían los clics.
 - Cerrado no deja procesos. Ocultos no gastan CPU. No arranca solo con el PC.
 
 ## Cómo está organizado
@@ -43,12 +49,17 @@ falso y llaman a `gata.paso()`. El gato mediano avanza dentro de ese mismo paso.
   para relacionarse con `self.mama`. Solo la gata tiene temporizadores.
 - **Personalidad**: constantes de clase (`PESOS`, `SIESTA`, `GUSTO_ARBOL`,
   `GANAS_SUBIR`...) y los valores de `config.json`.
-- **Orden de decisión** en `pensar()`: cazar la lagartija > perseguir > comer y arenero > arañar > árbol > lo demás.
+- **Orden de decisión** en `pensar()`: cazar la lagartija > perseguir > comer y arenero > pelota > puntero > arañar > árbol > lo demás.
 - **`Lagartija`** (`lagartija.py`): no tiene temporizador; la mueve `Gato.paso()` y
   cuenta en fotogramas. Los gatos la siguen con `cazar()`.
 - **`Comedero`** y **`Arenero`** (`muebles.py`): tampoco tienen temporizador. Los pasos
   están en `Gato.rutina_diaria()`; un sitio está ocupado si la `rutina` del otro gato
   lo dice, sin reservas que liberar. El arenero se pone delante del gato que lo usa.
+- **`Pelota`** (`pelota.py`): la mueve `Gato.paso()`. Cada `lanzamiento` hace que cada
+  gato decida una vez si va. Si el `portador` deja de "llevar", la pelota se suelta.
+- **`Raton`**: lo lee la gata una vez por paso y lo comparten. En las pruebas se
+  sustituye `gata.raton.leer`.
+- Para interrumpir cualquier juego llama a `dejar_juegos()`.
 - **`Mando`**: instancia única por QLocalSocket; muestra el menú.
 
 `config.json` manda sobre `CONFIG_POR_DEFECTO` y `CONFIG_GATITO`: si cambias un

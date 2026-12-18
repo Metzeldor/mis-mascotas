@@ -19,6 +19,11 @@ cerrar). Necesita una sesión X11; en Wayland solo caminan por el suelo.
 Arrástralos a los lados para cambiarlos de sitio. Un clic rellena el comedero o
 limpia el arenero; el comedero vacío se rellena solo al cabo de medio minuto.
 
+## Pelota y ratón
+
+Arrastra la pelota y suéltala para lanzarla: el gato mediano suele traértela. Si
+mueves el puntero cerca del suelo, lo persiguen. Ambas cosas se quitan en el menú.
+
 ## Archivos
 
 | Archivo | Contenido |
@@ -27,6 +32,7 @@ limpia el arenero; el comedero vacío se rellena solo al cabo de medio minuto.
 | `arbol.py` | Árbol de Navidad: dibujo, balanceo y luces |
 | `lagartija.py` | Lagartija que aparece de vez en cuando y los gatos persiguen |
 | `muebles.py` | Comedero (comida y agua) y arenero |
+| `pelota.py` | Pelota: física, lanzamiento con el ratón y dibujo |
 | `config.json` | Ajustes: tamaño, colores, velocidad, altura de salto... |
 | `pruebas/` | Pruebas automáticas; no necesitan pantalla |
 | `herramientas/hoja_de_poses.py` | Dibuja todas las poses en un PNG |
