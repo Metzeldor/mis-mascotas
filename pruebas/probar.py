@@ -164,6 +164,127 @@ class Caso(unittest.TestCase):
             self.assertTrue(g.en_aire)
             self.assertFalse(g.agarrado())
 
+    def lagartija(self, gata, gatito):
+        lag = M.Lagartija({}, [gata, gatito], M.FLAGS_BASE)
+        gata.lagartija = gatito.lagartija = lag
+        self.addCleanup(lag.hide)
+        return lag
+
+    def test_persiguen_a_la_lagartija(self):
+        caza, atrapadas = Counter(), 0
+        for s in range(30):
+            gata, gatito, _ = self.mundo(s, [ventana(0.33)])
+            lag = self.lagartija(gata, gatito)
+            lag.aparecer()
+            giros, antes, vista = 0, (gata.dir, gatito.dir, lag.dir), False
+            for _ in self.pasar(gata, 1500):
+                if lag.modo == "fuera":
+                    break
+                for g, n in ((gata, "gata"), (gatito, "gatito")):
+                    caza[n, s] += g.cazando
+                vista |= lag.modo == "atrapada"
+                ahora = (gata.dir, gatito.dir, lag.dir)
+                giros += sum(a != b for a, b in zip(antes, ahora))
+                antes = ahora
+            self.assertEqual(lag.modo, "fuera", "la lagartija no se fue")
+            self.assertLess(giros, 90)
+            atrapadas += vista
+            for _ in self.pasar(gata, 3):
+                pass
+            self.assertFalse(gata.cazando or gatito.cazando)
+        print("atrapadas", atrapadas, "de 30; persiguen gata/gatito:",
+              *(sum(v > 0 for (k, _), v in caza.items() if k == n)
+                for n in ("gata", "gatito")))
+        self.assertGreater(sum(v > 0 for (n, _), v in caza.items() if n == "gatito"), 25)
+        self.assertGreater(sum(v > 0 for (n, _), v in caza.items() if n == "gata"), 15)
+        self.assertGreater(atrapadas, 5)
+
+    def muebles(self, gata, gatito):
+        res = []
+        for clase, pos in ((M.Comedero, 0.6), (M.Arenero, 0.1)):
+            m = clase({"posicion": pos}, gata.esc_base,
+                      os.path.join(TEMPORAL.name, "nada.json"), M.FLAGS_BASE)
+            m.gatos = [gata, gatito]
+            m.show()
+            self.addCleanup(m.hide)
+            for g in m.gatos:
+                setattr(g, clase.CLAVE, m)
+                g.prox_comida = Reloj.t + random.uniform(40, 100)
+            res.append(m)
+        return res
+
+    def test_comen_beben_y_luego_arenero(self):
+        for s in range(5):
+            gata, gatito, _ = self.mundo(s, [ventana(0.33)], arbol=True)
+            comedero, arenero = self.muebles(gata, gatito)
+            lag = self.lagartija(gata, gatito)
+            pasos = {gata: [], gatito: []}
+            for _ in self.pasar(gata, 20000):    # 20 minutos
+                for g, lista in pasos.items():
+                    if g.rutina and (not lista or lista[-1] != g.rutina):
+                        lista.append(g.rutina)
+                    if g.rutina == "comer" and g.estado == "comer":
+                        self.assertLess(g.x, comedero.x)
+                    if g.rutina == "beber" and g.estado == "beber":
+                        self.assertGreater(g.x, comedero.x)
+                for paso in ("comer", "beber"):
+                    self.assertFalse(gata.rutina == gatito.rutina == paso)
+                self.assertFalse(gata.en_la_arena() and gatito.en_la_arena())
+                if arenero.montones >= 3:
+                    arenero.accion()
+            for lista in pasos.values():
+                comidas, aliviado = lista.count("beber"), lista.count("tapar")
+                self.assertTrue(2 <= comidas <= 8, lista)
+                self.assertGreater(aliviado, 0)
+                self.assertLessEqual(aliviado, comidas)
+                self.assertLess(lista.index("beber"), lista.index("cavar"))
+
+    def test_come_al_despertar_de_la_siesta(self):
+        gata, gatito, _ = self.mundo(1)
+        self.muebles(gata, gatito)
+        gata.ESTADOS, gata.PESOS = ["dormir"], [1]      # encadenaría siestas
+        gata.prox_comida = 0.0
+        gata.cambiar_estado("dormir")
+        despierta = gata.proximo_cambio
+        for _ in self.pasar(gata, 1500):
+            if gata.rutina:
+                break
+        self.assertEqual(gata.rutina, "ir_comida")
+        self.assertGreaterEqual(Reloj.t, despierta)
+
+    def test_arenero_y_comedero_al_clic(self):
+        gata, gatito, _ = self.mundo(1)
+        comedero, arenero = self.muebles(gata, gatito)
+        for _ in range(9):
+            arenero.ensuciar()
+        self.assertEqual(arenero.montones, arenero.MAX_MONTONES)
+        arenero.accion()
+        self.assertEqual(arenero.montones, 0)
+        comedero.consumir("comida", 1)
+        self.assertFalse(comedero.queda("comida"))
+        comedero.accion()
+        self.assertTrue(comedero.queda("comida"))
+
+    def test_lagartija_es_ocasional(self):
+        gata, gatito, _ = self.mundo(2)
+        lag = self.lagartija(gata, gatito)
+        visitas, fuera, visible = 0, True, 0
+        for _ in self.pasar(gata, 60000):        # una hora
+            visitas += fuera and lag.modo != "fuera"
+            fuera = lag.modo == "fuera"
+            visible += not fuera
+        print("visitas por hora", visitas, "visible", f"{visible / 60000:.0%}")
+        self.assertTrue(8 <= visitas <= 30)
+
+    def test_dormir_manda_sobre_la_caza(self):
+        gata, gatito, _ = self.mundo(3)
+        lag = self.lagartija(gata, gatito)
+        lag.aparecer()
+        for g in (gata, gatito):
+            g.ordenar("dormir")
+        for _ in self.pasar(gata, 50):
+            self.assertFalse(gata.cazando or gatito.cazando)
+
     def test_ocultos_no_gastan(self):
         M.CANAL = f"prueba-mascotas-{os.getpid()}"
         M.fijar_siempre_encima = lambda w: None
@@ -172,8 +293,11 @@ class Caso(unittest.TestCase):
         gata.timer_ventanas.start(500)
         mando = M.Mando([gata, gatito], a)
         self.addCleanup(mando.servidor.close)
+        lag = self.lagartija(gata, gatito)
+        lag.aparecer()
         mando.ver_gatos(False)
         a.hide()
+        self.assertFalse(lag.isVisible())
         for t in (gata.timer, gata.timer_ventanas, a.timer):
             self.assertFalse(t.isActive())
         mando.llamar(QPoint(200, 100))
