@@ -1,0 +1,11 @@
+__pycache__/
+dist/
+poses.png
+*.antes-*
+morgana-nueva/
+morgana-anterior/
+*.blend
+*.blend1
+*-antes-cola/
+caricatura-nueva/
+*-antes-paso/

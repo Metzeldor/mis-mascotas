@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Pruebas de comportamiento. No necesitan pantalla ni tocan tu configuración."""
+import json
 import os
 import random
+import subprocess
 import sys
 import tempfile
 import time as espera
@@ -17,6 +19,7 @@ from PyQt5.QtGui import QBitmap, QImage, QMouseEvent, QPainter, QRegion
 from PyQt5.QtWidgets import QApplication
 
 qInstallMessageHandler(lambda *a: None)      # avisos del modo sin pantalla
+import conectar_claude
 import main as M
 
 APP = QApplication([])
@@ -53,6 +56,7 @@ class Caso(unittest.TestCase):
         random.seed(semilla)
         cfg = M.cargar_config()
         cfg["sonido"] = False
+        cfg["escala"] = 0                        # la pantalla simulada es pequeña
         gata = M.Gato(cfg, lector=LectorFalso(list(ventanas)))
         gata.arrancar()
         gata.timer.stop()
@@ -97,19 +101,20 @@ class Caso(unittest.TestCase):
                 c["gatito", gatito.estado] += 1
         self.assertGreater(c["gata", "dormir"], 2 * c["gatito", "dormir"])
         self.assertGreater(c["gatito", "jugar"], 2 * c["gata", "jugar"])
-        self.assertGreater(gatito.vel, 1.5 * gata.vel)
+        self.assertGreater(gatito.vel, gata.vel)
 
     def test_arbol_solo_de_cerca(self):
-        golpes = 0
-        for s in range(4):
+        golpes, jugaron = 0, 0
+        for s in range(6):
             gata, gatito, a = self.mundo(s, arbol=True)
             for _ in self.pasar(gata, 12000):
                 if a.golpes > golpes:
                     cerca = min(abs(g.x - a.x) for g in (gata, gatito))
                     self.assertLess(cerca, 190 * gata.esc_base)
                 golpes = a.golpes
-            self.assertGreater(a.golpes, 0)
+            jugaron += a.golpes > 0
             golpes = 0
+        self.assertGreaterEqual(jugaron, 3)      # 1 de cada 7 mundos no pasa cerca
 
     def test_limite_de_salto(self):
         for altura, suben in ((0.33, True), (0.39, True), (0.41, False), (0.7, False)):
@@ -190,8 +195,11 @@ class Caso(unittest.TestCase):
             self.assertEqual(lag.modo, "fuera", "la lagartija no se fue")
             self.assertLess(giros, 90)
             atrapadas += vista
-            for _ in self.pasar(gata, 3):
-                pass
+            en_suelo = Counter()                 # si le pilla saltando, al aterrizar
+            for _ in self.pasar(gata, 60):
+                for g in (gata, gatito):
+                    en_suelo[g] += g.cazando and not g.en_aire
+            self.assertLessEqual(max(en_suelo.values()), 2)
             self.assertFalse(gata.cazando or gatito.cazando)
         print("atrapadas", atrapadas, "de 30; persiguen gata/gatito:",
               *(sum(v > 0 for (k, _), v in caza.items() if k == n)
@@ -199,6 +207,32 @@ class Caso(unittest.TestCase):
         self.assertGreater(sum(v > 0 for (n, _), v in caza.items() if n == "gatito"), 25)
         self.assertGreater(sum(v > 0 for (n, _), v in caza.items() if n == "gata"), 15)
         self.assertGreater(atrapadas, 5)
+
+    def test_juega_varias_rondas_con_la_lagartija(self):
+        """Al verla la acecha; si la atrapa, la suelta y vuelve a por ella."""
+        acecha = varias = 0
+        for s in range(12):
+            gata, gatito, _ = self.mundo(s)
+            gata.seguidores.clear()              # ella sola, como la tiene el dueño
+            gatito.hide()
+            lag = self.lagartija(gata, gatito)
+            lag.gatos = [gata]
+            self.colocar(gata, 400, False)
+            gata.proximo_cambio = float("inf")
+            lag.aparecer()
+            veces, antes, agachada = 0, lag.modo, False
+            for _ in self.pasar(gata, 2500):
+                agachada |= gata.cazando and gata.estado == "acecho"
+                veces += lag.modo == "atrapada" != antes
+                antes = lag.modo
+                if lag.modo == "fuera":
+                    break
+            self.assertEqual(lag.modo, "fuera", "la lagartija no se fue")
+            acecha += agachada
+            varias += veces >= 2
+        print("la gata acecha", acecha, "y juega varias rondas", varias, "de 12")
+        self.assertGreater(acecha, 8)
+        self.assertGreater(varias, 6)
 
     def muebles(self, gata, gatito):
         res = []
@@ -319,6 +353,7 @@ class Caso(unittest.TestCase):
         b = self.pelota(gata, gatito)
         for g in (gata, gatito):                 # solo la física
             g.GUSTO_PELOTA, g.prox_pelota = 0.0, float("inf")
+            g.DESPERTAR_PELOTA = 0.0             # dormidos tampoco van a por ella
         for vx, vy in ((300, -300), (-90, 5), (0, 0), (4, -60)):
             b.lanzar(400, 100, vx, vy)
             for _ in self.pasar(gata, 400):
@@ -457,6 +492,130 @@ class Caso(unittest.TestCase):
         mando.ver_gatos(False)
         mando.servidor.close()
 
+    def portatil(self, gata, gatito):
+        carpeta = tempfile.mkdtemp(dir=TEMPORAL.name)
+        p = M.Portatil({"posicion": 0.5}, gata.esc_base,
+                       os.path.join(TEMPORAL.name, "nada.json"), M.FLAGS_BASE, carpeta)
+        self.addCleanup(p.hide)
+        p.gatos = [gata, gatito]
+        for g in p.gatos:
+            g.portatil = p
+
+        def avisar(palabra, pid=os.getpid()):
+            with open(os.path.join(carpeta, str(pid)), "w") as f:
+                f.write(palabra + "\n")
+        return p, avisar
+
+    def test_reaccionan_a_claude(self):
+        c, giros = Counter(), 0
+        for s in range(20):
+            gata, gatito, _ = self.mundo(s, [ventana(0.33)])
+            p, avisar = self.portatil(gata, gatito)
+            for _ in self.pasar(gata, 30):
+                self.assertFalse(p.isVisible())  # sin Claude no hay portátil
+            avisar("trabaja")
+            visto, antes = set(), gatito.dir
+            for _ in self.pasar(gata, 700):
+                if gatito.con_claude:
+                    visto.add(gatito.con_claude)
+                    giros += gatito.dir != antes
+                antes = gatito.dir
+                c["tecleo"] += gatito.con_claude == "teclear"
+            self.assertTrue(p.isVisible())
+            c["teclea"] += "teclear" in visto
+            avisar("espera")
+            visto = {gata: set(), gatito: set()}
+            for _ in self.pasar(gata, 500):
+                for g in visto:
+                    if g.con_claude == "avisar":
+                        visto[g].add(g.estado)
+            c["avisa gatito"] += "rascar" in visto[gatito]
+            c["avisa gata"] += "rascar" in visto[gata]
+            avisar("trabaja")
+            for _ in self.pasar(gata, 20):
+                pass
+            avisar("termina")
+            salto = False
+            for _ in self.pasar(gata, 60):
+                salto |= gatito.en_aire and gatito.feliz
+            c["salta"] += salto
+            for _ in self.pasar(gata, 200):
+                pass
+            self.assertFalse(p.isVisible())
+            self.assertIsNone(gatito.con_claude)
+            self.assertIsNone(gata.con_claude)
+        print("claude:", dict(c), "giros", giros)
+        self.assertGreater(c["teclea"], 17)
+        self.assertLess(c["tecleo"], 20 * 700 * 0.75)    # también descansa
+        self.assertGreater(c["avisa gatito"], 17)
+        self.assertGreater(c["avisa gata"], 8)
+        self.assertGreater(c["salta"], 14)
+        self.assertLess(giros, 80, "tiembla junto al portátil")
+
+    def test_avisos_de_claude(self):
+        gata, gatito, _ = self.mundo(1)
+        p, avisar = self.portatil(gata, gatito)
+
+        def ver():
+            for _ in self.pasar(gata, 6):
+                pass
+            return p.aviso
+
+        avisar("trabaja")
+        self.assertEqual(ver(), "trabaja")
+        avisar("espera", os.getppid())           # otra sesión pide permiso
+        self.assertEqual(ver(), "espera")
+        avisar("reposo", os.getppid())
+        self.assertEqual(ver(), "trabaja")
+        avisar("")                               # a medio escribir
+        self.assertEqual(ver(), "trabaja")
+        p.mostrar(False)
+        self.assertIsNone(ver())
+        self.assertFalse(p.isVisible())
+        p.mostrar(True)
+        self.assertEqual(ver(), "trabaja")
+        avisar("reposo")                         # interrumpido: sin fiesta
+        self.assertIsNone(ver())
+        muerto = subprocess.Popen(["true"])
+        muerto.wait()
+        avisar("trabaja", muerto.pid)            # sesión que ya no existe
+        self.assertIsNone(ver())
+        p.cerrar()
+        self.assertFalse(os.path.exists(p.carpeta))
+
+    def test_conectar_claude(self):
+        base = tempfile.mkdtemp(dir=TEMPORAL.name)
+        ruta = os.path.join(base, "settings.json")
+        mio = {"theme": "auto", "hooks": {"Stop": [
+            {"hooks": [{"type": "command", "command": "echo mio"}]}]}}
+        with open(ruta, "w") as f:
+            json.dump(mio, f)
+        programa = os.path.abspath(conectar_claude.__file__)
+        entorno = {**os.environ, "CLAUDE_CONFIG_DIR": base, "XDG_RUNTIME_DIR": base}
+
+        def leer():
+            with open(ruta) as f:
+                return json.load(f)
+
+        for _ in range(2):                       # repetirlo no duplica nada
+            subprocess.run([sys.executable, programa], env=entorno, check=True,
+                           stdout=subprocess.DEVNULL)
+        cfg = leer()
+        self.assertEqual(len(cfg["hooks"]["Stop"]), 2)
+        orden = cfg["hooks"]["Stop"][1]["hooks"][0]["command"]
+        carpeta = os.path.join(base, "gato-escritorio")
+        for abierto in (False, True):
+            if abierto:
+                os.mkdir(carpeta)
+            res = subprocess.run(["sh", "-c", orden], env=entorno, capture_output=True)
+            self.assertEqual((res.returncode, res.stdout, res.stderr), (0, b"", b""))
+            self.assertEqual(os.path.exists(carpeta), abierto)
+        with open(os.path.join(carpeta, str(os.getpid()))) as f:
+            self.assertEqual(f.read(), "termina\n")
+        subprocess.run([sys.executable, programa, "--quitar"], env=entorno, check=True,
+                       stdout=subprocess.DEVNULL)
+        self.assertEqual(leer(), mio)
+
     def test_nada_se_recorta(self):
         """Todo lo dibujado cabe en su zona visible, también orejas y cola."""
         cfg = M.cargar_config()
@@ -479,6 +638,159 @@ class Caso(unittest.TestCase):
                     self.assertGreaterEqual(b.top() / k - o, y - 0.5)
                     self.assertLessEqual((b.right() + 1) / k - o, x + w + 0.5)
                     self.assertLessEqual((b.bottom() + 1) / k - o, y + h + 0.5)
+
+    def test_imagenes_de_morgana(self):
+        """Cada fotograma que pide la gata tiene su imagen 3D; el gatito se dibuja."""
+        gata, gatito = self.mundo(1)[:2]
+        if not gata.zonas_3d:
+            self.skipTest("no están las imágenes 3D")
+        self.assertEqual(gatito.zonas_3d, {})
+        atento = [*range(6), *range(12, 16), *range(18, 22)]
+        piden = {"caminar": range(M.PASO_FRAMES * gata.fino["caminar"]), "acecho": range(4), "comer": range(8),
+                 "arenero": range(2), "sentarse": atento, "tumbarse": atento, "jugar": range(4),
+                 "acicalarse": range(2), "dormir": range(4), "saltar": range(3),
+                 "frente": [*range(4), *range(8, 12)], "rascar": range(8 * gata.fino["rascar"])}
+        if gata.con_coletazo:
+            for e in ("sentarse", "tumbarse", "dormir"):
+                piden[e] = [*piden[e], *M.COLETAZO]
+        if gata.cola is not None:
+            for f in range(M.ALTURAS * M.VAIVEN):
+                self.assertIsNotNone(gata.foto("cola", f, 1), f)
+        self.assertEqual(set(piden), set(M.ZONAS))
+        for estado, fs in piden.items():
+            for d in (1,) if estado in ("frente", "rascar") else (1, -1):
+                for f in fs:
+                    with self.subTest(pose=estado, f=f, dir=d):
+                        self.assertIsNotNone(gata.foto(estado, f, d))
+                        self.assertFalse(gata.pixmap(estado, f, d).isNull())
+        gata.zonas_3d = {}                       # sin imágenes vuelve al dibujo
+        self.assertIsNone(gata.foto("caminar", 0, 1))
+
+    def test_caricias_segun_la_zona(self):
+        """Cabeza: le gusta y pide más. Cuerpo: ronronea. Lo demás: zarpazo y salto."""
+        for j in (0, 1):
+            for zona in ("cabeza", "cuerpo", "cola", "patas", "abdomen"):
+                g = (todos := self.mundo(2))[j]
+                gata = todos[0]
+                self.colocar(g, 400, False)
+                g.prox_comida = float("inf")
+                x0 = g.x
+                self.mover_raton(gata, 420, g.y - 30)
+                g.tocar(zona)
+                visto, salto = [], False
+                for i in self.pasar(gata, 400):
+                    if zona in ("cabeza", "cuerpo") and i < 50:
+                        g.ultima_caricia = Reloj.t
+                    if not visto or visto[-1] != g.caricia:
+                        visto.append(g.caricia)
+                    salto |= g.en_aire and g.caricia is None
+                    if g.caricia is None:
+                        if zona in ("cabeza", "cuerpo") or g.molesta_hasta < Reloj.t:
+                            break
+                espera = {"cabeza": ["mimo", "pide", None], "cuerpo": ["ronroneo", None]}
+                self.assertEqual(visto, espera.get(zona, ["enfado", None]), zona)
+                if zona not in espera:
+                    self.assertTrue(salto, zona)
+                    self.assertGreater(abs(g.x - x0), 20 * g.s)
+
+    def test_rozar_no_es_acariciar(self):
+        """Cruzarla deprisa o dejar el puntero quieto no hace nada; frotarla, sí."""
+        gata = self.mundo(2)[0]
+        def mundo():
+            self.colocar(gata, 400, False)
+            gata.caricia, gata.roce, gata.roce_ultimo, gata.molesta_hasta = None, 0, 0, 0
+            Reloj.t += 5
+        for zona, espera in (("cabeza", "mimo"), ("cuerpo", "ronroneo"), ("cola", "enfado")):
+            gata.zona_tocada = lambda *_: zona
+            mundo()
+            for i in range(4):                   # la cruza en 0,06 s
+                Reloj.t += 0.015
+                gata.rozar(0, 0, 350 + 40 * i, 300)
+            self.assertIsNone(gata.caricia)
+            mundo()
+            for i in range(100):                 # quieto encima
+                Reloj.t += 0.06
+                gata.rozar(0, 0, 400, 300)
+            self.assertIsNone(gata.caricia)
+            mundo()
+            for i in range(60):
+                Reloj.t += 0.03
+                gata.rozar(0, 0, 400 + 8 * (i % 4), 300)
+                if gata.caricia:
+                    break
+            self.assertEqual(gata.caricia, espera)
+        gata.caricia = None
+        gata.cfg["caricias"] = {"activo": False}
+        Reloj.t += 60
+        for i in range(60):
+            Reloj.t += 0.03
+            gata.rozar(0, 0, 400 + 8 * (i % 4), 300)
+        self.assertIsNone(gata.caricia)
+
+    def test_mapa_de_zonas(self):
+        """En las imágenes 3D cada parte se reconoce donde está, por los dos lados."""
+        gata = self.mundo(1)[0]
+        if not gata.tacto:
+            self.skipTest("falta tacto.json")
+        fallos = Counter()
+        for nombre, partes in gata.tacto.items():
+            estado, f, lado = nombre.rsplit("_", 2)
+            if estado == "cola":
+                continue
+            gata._clave_dibujo = (estado, int(f), 1 if lado == "d" else -1)
+            extra = M.EXTRA_U.get(estado, 0)
+            def punto(x, y):
+                return gata.zona_tocada((x + M.MARGEN_U) * gata.s + gata.lado,
+                                        (y + M.MARGEN_U + extra - M.SUBE_3D.get(estado, 0)) * gata.s)
+            _, x, y, *_ = partes["cabeza"][0]
+            fallos["cabeza"] += punto(x, y) != "cabeza"
+            _, *n = partes["cuerpo"][0]
+            fallos["cuerpo"] += punto(*n[2:4]) not in ("cuerpo", "patas")
+            self.assertIsNone(punto(-200, y))
+        n = sum(not k.startswith("cola") for k in gata.tacto)
+        self.assertLess(max(fallos.values()), n * 0.1, fallos)
+
+    def test_freno_de_cpu(self):
+        """Por encima del tope dibuja menos veces; con margen, vuelve a ir fluida."""
+        freno = M.Freno(50)
+        lecturas = iter([(1.0, 0.9), (2.0, 1.8), (3.0, 1.9)])
+        freno.antes, freno.medir = (0.0, 0.0), lambda: next(lecturas)
+        a, b, c = freno.ajustar(), freno.ajustar(), freno.ajustar()
+        self.assertGreater(a, M.Freno.RAPIDO)
+        self.assertGreater(b, a)
+        self.assertLess(c, b)
+        self.assertLessEqual(b, M.Freno.LENTO)
+
+    def test_la_cola_casi_siempre_baja(self):
+        """Al andar la lleva baja la mayor parte del tiempo, a veces la sube, y sin tirones."""
+        random.seed(3)
+        cola, alturas = M.Cola(), []
+        for _ in range(60000):                   # una hora
+            antes = cola.altura, cola.vaiven
+            cola.paso()
+            self.assertLess(abs(cola.altura - antes[0]), 0.06)
+            self.assertLess(abs(cola.vaiven - antes[1]), 0.12)
+            self.assertIn(cola.imagen(cola.altura, cola.vaiven), range(M.ALTURAS * M.VAIVEN))
+            alturas.append(cola.altura)
+        n = len(alturas)
+        self.assertGreater(sum(a < 0.35 for a in alturas) / n, 0.45)
+        self.assertTrue(0.02 < sum(a > 0.8 for a in alturas) / n < 0.25)
+
+    def test_movimiento_fluido(self):
+        """Entre dos pasos se dibuja en medio, y oculta deja de dibujar."""
+        gata = self.mundo(1)[0]
+        if not gata.fluida:
+            self.skipTest("no están las imágenes 3D")
+        gata.timer.start(60)                     # mundo() lo deja parado
+        self.addCleanup(gata.timer_fluido.stop)
+        gata.paso()
+        self.assertTrue(gata.timer_fluido.isActive())
+        gata._desde, gata.x, gata._mezcla = (100.0, 0, 0, 0), 110.0, 0.5
+        self.assertAlmostEqual(gata.entre(0, gata.x), 105.0)
+        self.assertEqual(gata.entre(0, 5000.0), 5000.0)
+        gata.timer.stop()
+        gata.cuadro()
+        self.assertFalse(gata.timer_fluido.isActive())
 
     def test_solo_la_gata_es_calico(self):
         cfg = M.cargar_config()

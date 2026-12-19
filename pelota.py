@@ -182,8 +182,8 @@ class Pelota(QWidget):
         g = self.portador
         if g is not None:
             if g.juego_pelota == "llevar" and not g.agarrado():
-                self.x = g.x + g.dir * 31 * g.s  # en la boca
-                self.y = g.y - 31 * g.s
+                self.x = g.x + g.dir * g.boca[0] * g.s  # en la boca
+                self.y = g.y - g.boca[1] * g.s
                 self.recolocar()
                 return
             self.soltar()

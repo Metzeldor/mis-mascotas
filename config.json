@@ -10,10 +10,14 @@
   "color_panza": "#FFFFFF",
   "color_ojos": "#A8B356",
   "calico": true,
-  "velocidad": 1.2,
+  "modelo_3d": true,
+  "velocidad": 1.9,
   "sonido": true,
   "archivo_sonido": "",
   "intervalo_ms": 60,
+  "estilo": "realista",
+  "fluida": true,
+  "cpu_max": 50,
   "refresco_ventanas_ms": 500,
   "cambio_estado_min_s": 7,
   "cambio_estado_max_s": 15,
@@ -48,7 +52,7 @@
     "luces": "parpadeo",
     "posicion": 0.9659
   },
-  "cadencia": 0.75,
+  "cadencia": 0.9,
   "calma": true,
   "altura_max_salto": 0.4,
   "lagartija": {
@@ -75,5 +79,13 @@
   },
   "raton": {
     "activo": true
+  },
+  "caricias": {
+    "activo": true
+  },
+  "portatil": {
+    "activo": true,
+    "posicion": 0.1209,
+    "tamano": 1.0
   }
 }

@@ -23,6 +23,7 @@ def _pluma(color, ancho):
 
 class Mueble(QWidget):
     CLAVE = ""                  # apartado de config.json
+    NOMBRE = ""                 # para el menú; si falta, la clave
     ANCHO_U, ALTO_U = 80.0, 24.0
     MARGEN_BORDE = 50.0         # distancia mínima al borde de la pantalla
     ACCION = ""                 # lo que hace un clic
@@ -105,7 +106,7 @@ class Mueble(QWidget):
         elif ev.button() == Qt.RightButton:
             m = QMenu()
             m.addAction(self.ACCION, self.accion)
-            m.addAction("Ocultar " + self.CLAVE, lambda: self.mostrar(False))
+            m.addAction("Ocultar " + (self.NOMBRE or self.CLAVE), lambda: self.mostrar(False))
             m.exec_(ev.globalPos())
         QTimer.singleShot(80, self.ordenar_capas)
 
@@ -128,13 +129,17 @@ class Mueble(QWidget):
         else:
             self.accion()
 
+    def encendido(self):
+        """Lo que se guarda como "activo"."""
+        return self.isVisible()
+
     def guardar(self):
         zona = QApplication.primaryScreen().availableGeometry()
         try:
             with open(self.ruta_config, encoding="utf-8") as f:
                 cfg = json.load(f)
             datos = dict(cfg.get(self.CLAVE) or {})
-            datos.update(activo=self.isVisible(),
+            datos.update(activo=self.encendido(),
                          posicion=round((self.x - zona.left()) / zona.width(), 4))
             cfg[self.CLAVE] = datos
             tmp = self.ruta_config + ".tmp"

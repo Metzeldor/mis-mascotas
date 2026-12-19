@@ -117,6 +117,7 @@ class Lagartija(QWidget):
         self.dir = 1
         self.suelo = None
         self.fase = 0.0
+        self.rondas = 0
         self.cuenta = self.vida = self.quieta_giro = self.regate = self.regates = 0
         self.espera = self._fotogramas(20, 45)   # la primera visita tarda poco
 
@@ -138,6 +139,7 @@ class Lagartija(QWidget):
         self.x = float(x1 if self.dir > 0 else x2)
         self.modo, self.cuenta = "corre", self._fotogramas(1.5, 2.5)
         self.vida = self._fotogramas(22, 35)
+        self.rondas = random.randint(2, 4)       # veces que se deja atrapar antes de irse
         self.quieta_giro = self.regate = self.regates = 0
         self.recolocar()
         self.show()
@@ -154,10 +156,12 @@ class Lagartija(QWidget):
         """Un gato le pone la pata encima. False si se le escurre."""
         if not self.disponible() or self.regate > 0:
             return False
-        if random.random() < 0.7:                # se escurre entre las patas
+        if random.random() < 0.45:               # se escurre entre las patas
             self.regate, self.cuenta = int(150 / REGATE), 12
             return False
         self.modo, self.cuenta = "atrapada", self._fotogramas(1.6, 2.6)
+        self.rondas -= 1
+        self.vida = max(self.vida, self._fotogramas(9, 13))     # tiempo para otra ronda
         self.dir = 1 if self.x >= gato.x else -1
         # se queda justo delante de las patas, sin salirse de la pantalla
         self.x = min(max(gato.x + self.dir * 34 * self.esc, self.suelo[0]), self.suelo[1])
@@ -177,7 +181,10 @@ class Lagartija(QWidget):
                                                 self.suelo[1]))[2]
         if self.modo == "atrapada":
             self.fase += 1.3
-            if self.cuenta <= 0:
+            if self.cuenta <= 0 and self.rondas > 0:     # se suelta y sigue el juego
+                self.modo, self.cuenta = "corre", random.randint(16, 26)
+                self.regate = int(150 / REGATE)
+            elif self.cuenta <= 0:
                 self.modo = "escapa"
         elif self.modo == "escapa":
             self.avanzar(ESCAPE)
